@@ -453,6 +453,26 @@ function hasNonBlankText(value: unknown): value is string {
  * Base64 makes it a third larger again in the response. */
 export const MAX_ATTACHMENT_CONTENT_BYTES = 1024 * 1024;
 
+/**
+ * The most of BookStack's attachment read that get_attachment downloads. BookStack streams a
+ * file attachment's whole file, base64-encoded, inside that JSON response, whether or not the
+ * file is wanted, so without a cap every call on a large file would buffer all of it (about
+ * 67 MB for a 50 MB file) before discarding it. This fits a file of
+ * MAX_ATTACHMENT_CONTENT_BYTES plus 64 KiB for the rest of the record, which is far more
+ * than names, links and user details take; a longer response is cut off there.
+ */
+const ATTACHMENT_READ_MAX_BYTES = Math.ceil(MAX_ATTACHMENT_CONTENT_BYTES / 3) * 4 + 64 * 1024;
+
+/**
+ * Whether a request made with maxContentLength failed because the response went over it.
+ * Axios reports that as ERR_BAD_RESPONSE without an HTTP status; a response that breaks off
+ * or cannot be decoded carries the status it started with.
+ */
+function exceededMaxContentLength(error: unknown): boolean {
+  const { status, code } = safeErrorDetails(error);
+  return code === 'ERR_BAD_RESPONSE' && status === undefined;
+}
+
 /** Rounded up, so a file just over a limit never reads as equal to it. */
 function formatMiB(bytes: number): string {
   return `${Math.ceil(bytes / (1024 * 1024) * 100) / 100} MiB`;
@@ -2101,9 +2121,19 @@ export class BookStackClient {
    * and the whole file, base64-encoded, for a file attachment. The file is left out
    * unless asked for, because a large one floods the caller's context; a link's URL
    * is returned as `link`, the name create_attachment and update_attachment use.
+   *
+   * The read is cut off at ATTACHMENT_READ_MAX_BYTES, so this server never downloads
+   * much more of a file than include_content can return. A file over that comes back
+   * without size_bytes (see getAttachmentTooLargeToRead).
    */
   async getAttachment(id: number, options?: { includeContent?: boolean }): Promise<any> {
-    const response = await this.client.get(`/attachments/${id}`);
+    let response;
+    try {
+      response = await this.client.get(`/attachments/${id}`, { maxContentLength: ATTACHMENT_READ_MAX_BYTES });
+    } catch (error) {
+      if (!exceededMaxContentLength(error)) throw error;
+      return await this.getAttachmentTooLargeToRead(id, options);
+    }
     const { content, ...attachment } = response.data ?? {};
     const result: Record<string, any> = {
       ...attachment,
@@ -2128,6 +2158,33 @@ export class BookStackClient {
       result.content_encoding = 'base64';
     }
     return result;
+  }
+
+  /**
+   * A file attachment whose read went over ATTACHMENT_READ_MAX_BYTES, so its file is larger
+   * than include_content returns and was not downloaded to measure. Its details come from the
+   * attachment list, which BookStack sends without the file. They are the list's fields: no
+   * links, and created_by and updated_by as user IDs. size_note stands in for size_bytes.
+   */
+  private async getAttachmentTooLargeToRead(id: number, options?: { includeContent?: boolean }): Promise<any> {
+    const limit = `${formatMiB(MAX_ATTACHMENT_CONTENT_BYTES)} (${MAX_ATTACHMENT_CONTENT_BYTES} bytes)`;
+    if (options?.includeContent) {
+      throw new PublicError(
+        `Attachment ${id} is larger than ${limit}; include_content returns files up to that size. ` +
+        `Call get_attachment without include_content for its details and download_url.`
+      );
+    }
+    const response = await this.client.get('/attachments', { params: { 'filter[id]': id, count: 1 } });
+    const listed = Array.isArray(response.data?.data) ? response.data.data : [];
+    const attachment = listed.find((item: any) => Number(item?.id) === id);
+    if (!attachment) {
+      throw new PublicError(`Attachment ${id} is larger than ${limit}, and BookStack did not list its details.`);
+    }
+    return {
+      ...attachment,
+      download_url: `${this.baseUrl}/attachments/${attachment.id}`,
+      size_note: `Larger than ${limit}, so the file was not downloaded and its exact size is not known.`
+    };
   }
 
   async createAttachment(data: {
