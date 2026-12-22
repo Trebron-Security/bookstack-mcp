@@ -118,7 +118,11 @@ function searchTerms(name) {
 }
 
 class Skip {
-  constructor(reason) { this.reason = reason; }
+  /** `note`, if given, is printed on its own line under the row: text too long for it. */
+  constructor(reason, note = '') {
+    this.reason = reason;
+    this.note = note;
+  }
 }
 
 class ToolError extends Error {
@@ -134,10 +138,11 @@ function ensure(condition, message) {
 
 const rows = [];
 
-function record(status, check, detail = '') {
+function record(status, check, detail = '', note = '') {
   const text = snippet(redact(detail), 120);
   rows.push({ status, check, detail: text });
   console.log(`${status.padEnd(7)}${check.padEnd(22)}${text}`);
+  if (note) console.log(`${' '.repeat(29)}${snippet(redact(note), 400)}`);
 }
 
 /** Runs one check and records it. Returns PASS, SKIP or FAIL. */
@@ -145,7 +150,7 @@ async function check(name, fn) {
   try {
     const detail = await fn();
     if (detail instanceof Skip) {
-      record('SKIP', name, detail.reason);
+      record('SKIP', name, detail.reason, detail.note);
       return 'SKIP';
     }
     record('PASS', name, detail ?? '');
@@ -279,25 +284,34 @@ async function main() {
       return `${n} result${n === 1 ? '' : 's'} for ${own ? 'SMOKE_SEARCH_QUERY' : "the book's name"}`;
     });
 
-    /** get_page in every format. With a marker, each must be non-empty and contain it. */
+    /**
+     * get_page in every format. With a marker, each must be non-empty and contain it.
+     * When Markdown or text cannot be had for a page that has HTML (for Markdown, usually
+     * because the API role lacks Export Content), get_page returns the rendered HTML with a
+     * content_note saying why. The server documents that, so it is not a failure: the HTML
+     * is checked like any other format, and the row is a SKIP with the server's note under it.
+     */
     const readFormats = async (label, pageId, marker) => {
       let rawChars = 0;
       for (const format of FORMATS) {
         await check(`${label} ${format}`, async () => {
           const page = await call('get_page', { id: pageId, format });
           ensure(page?.id === pageId, `returned page ${page?.id}, expected ${pageId}`);
-          ensure(page.content_format === format, `content_format is ${page.content_format}`);
+          const note = typeof page.content_note === 'string' ? page.content_note.trim() : '';
+          const substituted = (format === 'markdown' || format === 'text') && page.content_format === 'html' && note !== '';
+          ensure(substituted || page.content_format === format,
+            `content_format is ${page.content_format}${page.content_format === 'html' ? ', with no content_note saying why' : ''}`);
           ensure(typeof page.content === 'string', 'the response has no content');
           const chars = page.content_total_chars ?? page.content.length;
           if (format === 'raw') rawChars = chars;
-          const hint = format === 'markdown'
-            ? '; Markdown of an HTML page needs the API role to have Export Content'
-            : '';
           if (marker) {
-            ensure(chars > 0, `content is empty${hint}`);
-            ensure(page.content.includes(marker), `content lacks the text the page was saved with${hint}`);
+            ensure(chars > 0, 'content is empty');
+            ensure(page.content.includes(marker), 'content lacks the text the page was saved with');
           } else if (chars === 0 && rawChars > 0 && format !== 'html') {
-            throw new Error(`content is empty although the page has stored HTML${hint}`);
+            throw new Error('content is empty although the page has stored HTML');
+          }
+          if (substituted) {
+            return new Skip(`${format} not checked: get_page returned the page's HTML (${chars} chars), with this note:`, note);
           }
           return `page ${pageId}: ${chars} chars${page.content_truncated ? ', first part read' : ''}`;
         });

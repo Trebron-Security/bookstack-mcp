@@ -27,6 +27,8 @@ interface MockOptions {
   wrongBook?: boolean;
   /** A PUT that sends tags saves none, so the page loses its run tag. */
   dropTagsOnUpdate?: boolean;
+  /** The Markdown export answers with this status, as for an API role without Export Content. */
+  markdownExportStatus?: number;
   /** The create responses name this existing item instead of the one just created. */
   pageReceiptId?: number;
   attachmentReceiptId?: number;
@@ -109,7 +111,10 @@ function mockBookStack(options: MockOptions = {}) {
       const id = Number(pageMatch[1]);
       const page = pages.get(id);
       if (!page) return json(404, { error: { message: 'Not found' } });
-      if (pageMatch[3] === 'markdown') return text(strip(page.html));
+      if (pageMatch[3] === 'markdown') {
+        if (options.markdownExportStatus) return json(options.markdownExportStatus, { error: { message: 'Refused' } });
+        return text(strip(page.html));
+      }
       if (pageMatch[3] === 'plaintext') return text(`${page.name}\n\n${strip(page.html)}`);
       if (method === 'DELETE') { pages.delete(id); return json(204); }
       if (method === 'PUT') {
@@ -270,6 +275,39 @@ test('write checks create, verify and delete only their own content', { skip }, 
     assert.deepEqual([...mock.comments.keys()], [EXISTING_COMMENT]);
     assertExistingUntouched(mock, run.stdout);
     assert.ok(!(run.stdout + run.stderr).includes(SECRET));
+  } finally {
+    await mock.close();
+  }
+});
+
+test('Markdown answered with HTML for want of Export Content is skipped with the server note, not failed', { skip }, async () => {
+  const mock = mockBookStack({ markdownExportStatus: 403 });
+  const base = await mock.listen();
+  try {
+    const read = await runScript({
+      BOOKSTACK_BASE_URL: base, BOOKSTACK_TOKEN_ID: 'example-id', BOOKSTACK_TOKEN_SECRET: SECRET,
+      SMOKE_BOOK_ID: String(BOOK_ID)
+    });
+    assert.equal(read.code, 0, read.stdout + read.stderr);
+    assert.equal(rowStatus(read.stdout, 'get_page markdown'), 'SKIP', read.stdout);
+    for (const check of ['get_page raw', 'get_page html', 'get_page text']) {
+      assert.equal(rowStatus(read.stdout, check), 'PASS', `${check}\n${read.stdout}`);
+    }
+    // The row says what happened; the server's content_note, on the next line, says why.
+    const lines = read.stdout.split(/\r?\n/);
+    const row = lines.findIndex(line => line.slice(7).startsWith('get_page markdown '));
+    assert.match(lines[row], /markdown not checked: get_page returned the page's HTML/);
+    assert.match(lines[row + 1], /^\s+This page has no Markdown source.*Export Content/);
+    assert.match(read.stdout, /0 failed/);
+    assert.ok(!(read.stdout + read.stderr).includes(PRIVATE_BODY), 'page body printed');
+
+    const write = await writeRun(base);
+    assert.equal(write.code, 0, write.stdout + write.stderr);
+    assert.equal(rowStatus(write.stdout, 'read back markdown'), 'SKIP', write.stdout);
+    for (const check of ['create_page', 'read back raw', 'read back html', 'read back text', 'replace_in_page', 'delete_page']) {
+      assert.equal(rowStatus(write.stdout, check), 'PASS', `${check}\n${write.stdout}`);
+    }
+    assert.deepEqual([...mock.pages.keys()], [11]);
   } finally {
     await mock.close();
   }
