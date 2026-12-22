@@ -890,7 +890,7 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
     writeTool(
       "create_page",
       {
-        description: "Create a new page in BookStack. Returns the saved page's stored source: markdown for Markdown pages, raw (the stored editor HTML, safe to edit and send back as update_page.html) for HTML pages; see content_format. Pass include_content: false for a short receipt (id, revision_count, url and similar) when you do not need the saved content returned.",
+        description: "Create a new page in BookStack. Returns the saved page's stored source: markdown for Markdown pages, raw (the stored editor HTML, which update_page.html takes) for HTML pages; see content_format. It is a complete base for the next edit only when content_truncated is false; otherwise read the rest with get_page in that content_format first. Pass include_content: false for a short receipt (id, revision_count, url and similar) when you do not need the saved content returned.",
         inputSchema: {
           name: z.string().describe("Page name"),
           book_id: z.coerce.number().min(1).describe("Book ID where the page will be created"),
@@ -926,7 +926,7 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
     writeTool(
       "update_page",
       {
-        description: "Update an existing page. Pass book_id (and optionally chapter_id) to move the page to a different location, or priority to reorder it. To change one passage of a page, replace_in_page avoids resending the whole source. Returns the saved page's stored source: markdown for Markdown pages, raw (the stored editor HTML, safe to edit and send back as update_page.html) for HTML pages; see content_format. Pass include_content: false for a short receipt when you do not need the saved content returned.",
+        description: "Update an existing page. Pass book_id (and optionally chapter_id) to move the page to a different location, or priority to reorder it. To change one passage of a page, replace_in_page avoids resending the whole source. Returns the saved page's stored source: markdown for Markdown pages, raw (the stored editor HTML, which update_page.html takes) for HTML pages; see content_format. It is a complete base for the next edit only when content_truncated is false; otherwise read the rest with get_page in that content_format first. Pass include_content: false for a short receipt when you do not need the saved content returned.",
         inputSchema: {
           id: z.coerce.number().min(1),
           name: z.string().optional().describe("Optional: New page name"),

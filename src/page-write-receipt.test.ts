@@ -80,6 +80,13 @@ test('page writes preserve content by default and support opt-in compact receipt
     assert.equal(full.json.content_total_chars, BIG.length);
     assert.equal(full.json.content, BIG.slice(0, 50000));
     assert.equal(full.json.content_truncated, true);
+    // A truncated echo saved back would cut the end off the page, so the descriptions call
+    // the echo an edit base only when it is complete.
+    for (const name of ['create_page', 'update_page']) {
+      const description = tools.find(tool => tool.name === name)!.description!;
+      assert.match(description, /complete base for the next edit only when content_truncated is false/, name);
+      assert.doesNotMatch(description, /safe to edit and send back/, name);
+    }
     const fullCreate = await call('create_page', { name: 'Small', book_id: 2, markdown: 'tiny' });
     assert.equal(fullCreate.json.content, 'tiny');
 
