@@ -70,7 +70,9 @@ test('create_page sets priority in the create request and reports when BookStack
       body: { name: 'Entry', book_id: 2, chapter_id: 3, html: '<p>entry</p>', priority: 0 }
     }]);
     assert.equal(first.json.priority, 0);
-    assert.equal(first.json.content_format, 'markdown');
+    // An HTML page's write echo is its stored HTML (the content fallback change).
+    assert.equal(first.json.content_format, 'raw');
+    assert.equal(first.json.content, '<p>entry</p>');
     assert.equal('warning' in first.json, false);
 
     // Omitting priority leaves the request as it was, and BookStack picks the position.
