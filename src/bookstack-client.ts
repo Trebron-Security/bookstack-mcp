@@ -2,6 +2,7 @@ import axios, { AxiosInstance, AxiosAdapter } from 'axios';
 import https from 'https';
 import { Semaphore } from './util/semaphore.js';
 import { countWords, stripHtml } from './util/word-count.js';
+import { htmlSnippetToText } from './util/html-text.js';
 import { BookStackRateLimitError, rateLimitedAdapter } from './util/rate-limit.js';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { MAX_IMAGE_BYTES, readImageSource } from './image-source.js';
@@ -45,6 +46,9 @@ const BOOK_FILTER_SCAN_LIMIT = 500;
 // beyond about 8 KB, so a longer query cannot work. Refusing it up front also bounds the
 // time spent reading the query here, before BookStack is called.
 export const SEARCH_QUERY_MAX_LENGTH = 2000;
+// The longest content_preview a search result carries, in characters. BookStack's own
+// preview is about 260 characters of text around the matched terms, sent as HTML.
+const SEARCH_PREVIEW_MAX_CHARS = 200;
 
 function checkSearchQueryLength(query: string): void {
   if (query.length > SEARCH_QUERY_MAX_LENGTH) {
@@ -201,6 +205,19 @@ function unseenSearchResults(results: SearchResult[], seen = new Set<string>()):
 
 function isLastSearchPage(results: SearchResult[], page: number, pageSize: number, total?: number): boolean {
   return results.length < pageSize || (total !== undefined && page * pageSize >= total);
+}
+
+/**
+ * Whether results follow the window [offset, offset + count) that returned `window`.
+ * BookStack's total counts every match. Before v25.11 it adds up the matches of each type
+ * while paging each type on its own, so results follow only if some type filled its window.
+ */
+function searchHasMore(window: SearchResult[], perType: boolean, offset: number, count: number, total?: number): boolean {
+  if (total !== undefined && offset + count >= total) return false;
+  if (!perType) return total !== undefined || window.length >= count;
+  const perTypeCounts = new Map<string, number>();
+  for (const result of window) perTypeCounts.set(result.type, (perTypeCounts.get(result.type) ?? 0) + 1);
+  return [...perTypeCounts.values()].some((n) => n >= count);
 }
 
 // Writes to one page through this process run one at a time: replace_in_page,
@@ -453,6 +470,10 @@ export interface User {
   avatar_url?: string;
 }
 
+/**
+ * One result of BookStack's /api/search, which first appeared in v21.11. Other fields it
+ * sends, such as draft and template, pass through unread.
+ */
 export interface SearchResult {
   type: string;
   id: number;
@@ -462,10 +483,28 @@ export interface SearchResult {
   chapter_id?: number;
   created_at?: string;
   updated_at?: string;
-  preview_content?: {
-    name: string;
-    content: string;
-  };
+  tags?: { name: string; value: string }[];
+  /** BookStack's link to the item, built from its APP_URL. Returned from v21.12. */
+  url?: string;
+  /** Parent book (pages and chapters) and chapter (pages in one). Returned from v24.12. */
+  book?: { id: number; name: string; slug: string };
+  chapter?: { id: number; name: string; slug: string };
+  /**
+   * The name, and about 260 characters of the item's text around the matched terms (its
+   * start when the query has no terms), each escaped as HTML with <strong> around every
+   * match. Returned from v21.12.
+   */
+  preview_html?: { name?: string; content?: string };
+}
+
+/**
+ * One window of a search's results, from whichever BookStack search was read. `total` is the
+ * number of matches when it is known, and `more` whether results follow the window.
+ */
+interface SearchWindow {
+  results: SearchResult[];
+  total?: number;
+  more: boolean;
 }
 
 export interface ListResponse<T> {
@@ -753,25 +792,22 @@ export class BookStackClient {
     };
   }
 
-  private async enhanceSearchResults(results: SearchResult[], originalQuery: string): Promise<any> {
-    const enhancedResults = await Promise.all(
-      results.map(async (result) => {
-        const url = await this.generateContentUrl(result);
-        const preview = result.preview_content?.content;
-        const out: any = { ...result, url };
-        if (preview) {
-          out.content_preview = preview.length > 150 ? `${preview.substring(0, 150)}...` : preview;
-        }
-        return out;
-      })
-    );
-
-    return {
-      search_query: originalQuery,
-      search_url: this.generateSearchUrl(originalQuery),
-      total: results.length,
-      results: enhancedResults
-    };
+  /**
+   * A BookStack search result as every tool returns it, whichever search route it came
+   * from. BookStack's preview_html becomes content_preview, a short plain-text form of its
+   * content; its name half repeats `name`. BookStack's own url is kept, and one is built
+   * only when it is missing (before v21.12), which saves looking up book slugs.
+   */
+  private async shapeSearchResult(result: SearchResult): Promise<any> {
+    const { preview_html: previewHtml, ...fields } = result;
+    const out: any = { ...fields };
+    if (typeof out.url !== 'string' || !out.url) out.url = await this.generateContentUrl(result);
+    const content = previewHtml?.content;
+    if (typeof content === 'string') {
+      const preview = htmlSnippetToText(content, SEARCH_PREVIEW_MAX_CHARS);
+      if (preview) out.content_preview = preview;
+    }
+    return out;
   }
 
   private async generateContentUrl(result: SearchResult): Promise<string> {
@@ -842,22 +878,10 @@ export class BookStackClient {
     const count = searchCount(options?.count);
     const offset = searchOffset(options?.offset);
     if (bookId === undefined) {
-      const window = await this.searchWindow(searchQuery, offset, count);
-      const out = await this.enhanceSearchResults(window, query);
-      if (window.length <= count) return out;
-      // Only a BookStack that pages each content type separately returns more than count.
-      // Advancing offset by the number returned would then skip results, so say how to go on.
-      const { results, ...summary } = out;
-      return {
-        ...summary,
-        note: `This BookStack version pages search results by content type, so up to ${count} ` +
-          `results of each type are returned. To continue, use offset ${offset + count}.`,
-        results,
-      };
+      return this.searchResponse(query, offset, count, await this.searchWindow(searchQuery, offset, count));
     }
 
     const scan = await this.searchWithinBook(searchQuery, bookId, offset, count);
-    const { results, ...summary } = await this.enhanceSearchResults(scan.results, query);
     const bookFilter: Record<string, unknown> = { book_id: bookId, scanned: scan.scanned };
     if (scan.truncated) {
       bookFilter.truncated = true;
@@ -865,8 +889,40 @@ export class BookStackClient {
         `highest-ranked matches across the wiki were checked here; matches in this book that rank ` +
         `lower may be missing. Add more specific search terms to find them.`;
     }
-    // Ahead of the results, so it is read before them.
-    return { ...summary, book_filter: bookFilter, results };
+    return this.searchResponse(query, offset, count, scan, bookFilter);
+  }
+
+  /**
+   * What search_content and search_pages return for one window of results, whichever
+   * BookStack search it was read from: the number of matches when known, the number
+   * returned, the offset to continue from, any book filter or note, and then the results,
+   * each shaped by shapeSearchResult.
+   */
+  private async searchResponse(
+    query: string,
+    offset: number,
+    count: number,
+    window: SearchWindow,
+    bookFilter?: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const out: Record<string, unknown> = {
+      search_query: query,
+      search_url: this.generateSearchUrl(query),
+    };
+    if (window.total !== undefined) out.total = window.total;
+    out.returned = window.results.length;
+    out.next_offset = window.more ? offset + count : null;
+    if (bookFilter) out.book_filter = bookFilter;
+    if (window.results.length > count) {
+      // Only a BookStack that pages each content type separately returns more than count.
+      // Advancing offset by the number returned would then skip results, so say how to go on.
+      out.note = `This BookStack version pages search results by content type, so up to ${count} ` +
+        `results of each type are returned.` +
+        (window.more ? ` To continue, use offset ${offset + count}.` : '');
+    }
+    // Last, so the summary, note and book filter are read before the results.
+    out.results = await Promise.all(window.results.map((result) => this.shapeSearchResult(result)));
+    return out;
   }
 
   /** One BookStack search page. `count` must be 1-100. */
@@ -880,27 +936,31 @@ export class BookStackClient {
   }
 
   /**
-   * Ranked results [offset, offset + count) of a search. On a BookStack that pages each
-   * content type separately (before v25.11), that window is taken from each type's ranked
-   * results, so up to `count` results of each type are returned.
+   * Ranked results [offset, offset + count) of a search, BookStack's total and whether
+   * results follow. On a BookStack that pages each content type separately (before v25.11),
+   * that window is taken from each type's ranked results, so up to `count` results of each
+   * type are returned.
    */
-  private async searchWindow(query: string, offset: number, count: number): Promise<SearchResult[]> {
+  private async searchWindow(query: string, offset: number, count: number): Promise<SearchWindow> {
     // The common case, a window that is exactly one BookStack page, is one request. The page
     // is returned whole: if it holds more than `count`, BookStack paged per type, and every
     // result in it is in that type's window. Cutting it would lose them for good, because
     // the next offset asks for the next page of each type.
     if (count <= SEARCH_PAGE_MAX && offset % count === 0) {
-      return (await this.fetchSearchPage(query, offset / count + 1, count)).results;
+      const { results, total } = await this.fetchSearchPage(query, offset / count + 1, count);
+      return { results, total, more: searchHasMore(results, results.length > count, offset, count, total) };
     }
     const firstPage = Math.floor(offset / SEARCH_PAGE_MAX) + 1;
     const lastPage = Math.floor((offset + count - 1) / SEARCH_PAGE_MAX) + 1;
     const collected: SearchResult[] = [];
     let perType = false;
+    let total: number | undefined;
     for (let page = firstPage; page <= lastPage; page++) {
-      const { results, total } = await this.fetchSearchPage(query, page, SEARCH_PAGE_MAX);
-      perType ||= results.length > SEARCH_PAGE_MAX;
-      collected.push(...results);
-      if (isLastSearchPage(results, page, SEARCH_PAGE_MAX, total)) break;
+      const fetched = await this.fetchSearchPage(query, page, SEARCH_PAGE_MAX);
+      total = fetched.total ?? total;
+      perType ||= fetched.results.length > SEARCH_PAGE_MAX;
+      collected.push(...fetched.results);
+      if (isLastSearchPage(fetched.results, page, SEARCH_PAGE_MAX, fetched.total)) break;
     }
     const unique = unseenSearchResults(collected);
     const start = offset - (firstPage - 1) * SEARCH_PAGE_MAX;
@@ -910,13 +970,18 @@ export class BookStackClient {
     if (!perType && firstPage > 1 && new Set(unique.map((result) => result.type)).size > 1) {
       perType = await this.searchPagesPerType(query);
     }
-    if (!perType) return unique.slice(start, start + count);
-    const rankInType = new Map<string, number>();
-    return unique.filter((result) => {
-      const rank = rankInType.get(result.type) ?? 0;
-      rankInType.set(result.type, rank + 1);
-      return rank >= start && rank < start + count;
-    });
+    let results: SearchResult[];
+    if (perType) {
+      const rankInType = new Map<string, number>();
+      results = unique.filter((result) => {
+        const rank = rankInType.get(result.type) ?? 0;
+        rankInType.set(result.type, rank + 1);
+        return rank >= start && rank < start + count;
+      });
+    } else {
+      results = unique.slice(start, start + count);
+    }
+    return { results, total, more: searchHasMore(results, perType, offset, count, total) };
   }
 
   /**
@@ -936,9 +1001,12 @@ export class BookStackClient {
    * the book; matches ranked below the scan limit are missed, which `truncated` reports.
    * The scan reads pages in the same order on every call, so `offset` within the book is
    * stable whether BookStack ranks all types together or pages each type separately.
+   *
+   * `total`, the number of matches in the book, is known only when the scan reached the end
+   * of BookStack's results. Otherwise `more` says whether the window was filled, so more
+   * matches may follow; when the scan limit stopped it short, paging on cannot find more.
    */
-  private async searchWithinBook(query: string, bookId: number, offset: number, count: number): Promise<{
-    results: SearchResult[];
+  private async searchWithinBook(query: string, bookId: number, offset: number, count: number): Promise<SearchWindow & {
     scanned: number;
     truncated: boolean;
   }> {
@@ -966,6 +1034,8 @@ export class BookStackClient {
     }
     return {
       results: matches.slice(offset, wanted),
+      total: exhausted ? matches.length : undefined,
+      more: exhausted ? matches.length > wanted : matches.length >= wanted,
       scanned,
       truncated: !exhausted && matches.length < wanted,
     };
@@ -1511,20 +1581,11 @@ export class BookStackClient {
     const response = await this.client.get('/search', { params });
     const results = response.data.data || response.data;
 
-    // Use the search response data as-is — callers fetch full details via
-    // get_page/get_book/get_chapter if needed. URL enhancement resolves a book
-    // slug per item, but getBookSlug bulk-warms its cache once, so this is +1
-    // request, not the per-item N+1 it would otherwise be.
+    // Shaped like search_content's results; callers fetch full details via
+    // get_page/get_book/get_chapter if needed. With no search terms, content_preview
+    // is the start of each item's text.
     const enhancedResults = await Promise.all(
-      results.map(async (result: SearchResult) => {
-        const url = await this.generateContentUrl(result);
-        const preview = result.preview_content?.content;
-        const out: any = { ...result, url };
-        if (preview) {
-          out.content_preview = preview.length > 200 ? `${preview.substring(0, 200)}...` : preview;
-        }
-        return out;
-      })
+      results.map((result: SearchResult) => this.shapeSearchResult(result))
     );
 
     // `/search` orders by relevance, not recency, so sort newest-first here.
