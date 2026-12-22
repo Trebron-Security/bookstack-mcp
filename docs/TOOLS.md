@@ -306,7 +306,7 @@ HTTP URL sources require `BOOKSTACK_IMAGE_ALLOWED_HOSTS=images.example.com` (inc
 
 ## Exports, attachments, comments, and recovery
 
-- **Export:** pass `{"id": 42, "format": "pdf"}` to `export_page`, or use `html`, `markdown`, `plaintext`, or `zip`. Text formats return content; PDF/ZIP return BookStack web download URLs, which may require a separate browser login. A URL is not a downloaded local file.
+- **Export:** pass `{"id": 42, "format": "pdf"}` to `export_page`, or use `html`, `markdown`, `plaintext`, or `zip`. Text formats return content; PDF/ZIP return BookStack web download URLs, which may require a separate browser login. A URL is not a downloaded local file. To build a PDF/ZIP URL the server reads only the item and its book, so the API account needs no **Export Content** for it; the browser user who opens the link does.
 - **Link attachment:** `create_attachment` takes `name`, `uploaded_to`, and `link`. File attachments already in BookStack can be listed/read, but this create tool adds URLs rather than uploading file bytes.
 - **File attachment:** see [Attach a file](#attach-a-file). To read one, see [Read an attachment](#read-an-attachment).
 - **Comment:** `create_comment` takes `page_id` and `html`; use `parent_id` to reply. `update_comment` can change `html` or set `archived` to `true`/`false`. These endpoints require BookStack v25.11+.

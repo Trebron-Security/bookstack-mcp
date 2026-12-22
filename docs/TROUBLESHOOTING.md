@@ -43,7 +43,7 @@ Start with the first step that fails. Keep tokens and secrets out of screenshots
 | Tags disappeared | Supplying `tags` replaces the full list. Read existing tags first; omit the field to preserve them. To add or remove single tags, use [`update_tags`](TOOLS.md#update-tags-only), which keeps the rest |
 | Page content empty after a tag change | BookStack before v21.08 clears a page's content when an update has no `html` or `markdown`, as `update_tags` and a tags-only `update_page` send, and stores no revision of it. Restore the page's latest revision in BookStack, and upgrade before saving page tags alone |
 | Changelog / comments / revisions unavailable | Revision `changelog` requires BookStack v26.09+ (older versions ignore it); comment endpoints need v25.11+; revision tools need v26.12+ |
-| PDF/ZIP download asks for login | It is a BookStack web-export URL, not a local file or token-bearing download. Authenticate in the browser |
+| PDF/ZIP download asks for login | It is a BookStack web-export URL, not a local file or token-bearing download. Authenticate in the browser as a user with **Export Content** |
 | 429 / `BOOKSTACK_RATE_LIMITED` | Reduce parallel work and check other clients sharing the token. Default concurrency is four per base URL/process. The 60-second API budget includes queue/backoff; extending it does not raise the wiki's rate limit |
 
 ## HTTP and containers
