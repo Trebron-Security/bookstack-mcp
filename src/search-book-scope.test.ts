@@ -48,8 +48,14 @@ function perTypeWindow(items: Item[], offset: number, count: number): number[] {
  * By default it pages one ranked list across all types, as BookStack v25.11 and later do.
  * With perType it pages as earlier versions do: one query per content type, each paged
  * with page/count, merged and sorted by score, so a page can hold up to count of each type.
+ * beforeSearch runs before each search request is answered, numbered from 1, so a test can
+ * change the ranking between requests.
  */
-async function mockSearch(items: Item[], options: { ignorePage?: boolean; perType?: boolean } = {}) {
+async function mockSearch(items: Item[], options: {
+  ignorePage?: boolean;
+  perType?: boolean;
+  beforeSearch?: (request: number) => void;
+} = {}) {
   const requests: URLSearchParams[] = [];
   const refused: string[] = [];
   const bookLookups: string[] = [];
@@ -67,6 +73,7 @@ async function mockSearch(items: Item[], options: { ignorePage?: boolean; perTyp
     }
     const params = url.searchParams;
     requests.push(params);
+    options.beforeSearch?.(requests.length);
     const query = params.get('query') ?? '';
     const count = params.get('count');
     const page = params.get('page');
@@ -350,6 +357,45 @@ test('a search across types on BookStack before v25.11 returns every result once
     const out = await client.searchContent('vpn', { count: 20 });
     assert.deepEqual([out.total, out.returned, out.next_offset], [25, 25, null]);
     assert.match(out.note, /up to 20 results of each type are returned\.$/);
+  } finally {
+    await close(server);
+  }
+});
+
+test('following next_offset ends without an empty window, however BookStack pages types', async () => {
+  // 45 pages outrank 25 chapters. Before v25.11 BookStack's total of 70 adds up both types,
+  // but by offset 40 only 5 pages are left, a window no type fills, so nothing follows it.
+  const items = ranked(70, () => 1, rank => rank < 45 ? 'page' : 'chapter');
+  for (const perType of [true, false]) {
+    const { server, client, refused } = await mockSearch(items, { perType });
+    try {
+      const calls: any[] = [];
+      for (let offset: number | null = 0; offset !== null; offset = calls[calls.length - 1].next_offset) {
+        calls.push(await client.searchContent('vpn', { count: 20, offset }));
+      }
+      assert.deepEqual(calls.flatMap(ids).sort((a: number, b: number) => a - b),
+        Array.from({ length: 70 }, (_, i) => i + 1), `perType ${perType}`);
+      assert.deepEqual(calls.map(out => out.next_offset), perType ? [20, 40, null] : [20, 40, 60, null]);
+      assert.deepEqual(calls.map(out => out.returned), perType ? [40, 25, 5] : [20, 20, 20, 10]);
+      assert.deepEqual(refused, []);
+    } finally {
+      await close(server);
+    }
+  }
+
+  // A window read from several BookStack pages can come back short when the ranking shifts
+  // between those requests: a result moved from page 1 to page 2 is sent twice and kept once.
+  // BookStack still has results after the last page read, so the search goes on.
+  const shifting = ranked(300, () => 1);
+  const { server, client, pages } = await mockSearch(shifting, {
+    beforeSearch: (request) => {
+      if (request === 2) [shifting[99], shifting[100]] = [shifting[100], shifting[99]];
+    },
+  });
+  try {
+    const out = await client.searchContent('vpn', { count: 150, offset: 50 });
+    assert.deepEqual(pages(), [{ count: '100', page: '1' }, { count: '100', page: '2' }]);
+    assert.deepEqual([out.total, out.returned, out.next_offset], [300, 149, 200]);
   } finally {
     await close(server);
   }

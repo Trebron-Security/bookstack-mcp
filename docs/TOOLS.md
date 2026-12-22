@@ -128,7 +128,7 @@ BookStack returns at most 100 search results per request and pages them with a p
 
 BookStack before v25.11 searches each content type separately, pages each type's results on its own, and merges the pages. On those versions, a search that can match more than one type, such as `search_content` without `type`, returns up to `count` results **of each type** for the same `count` and `offset`, ranked within the response. When a response holds more than `count` results, a `note` ahead of the results says so and, if more follow, gives the next `offset`. Continue with `offset` plus `count`, which is what `next_offset` gives, not plus the number of results returned, or results are skipped.
 
-- `total` adds up the matches of every type. `next_offset` is `null` once no type can have more results; rarely, the window it points to holds none.
+- `total` adds up the matches of every type, so it can be more than the results left to page through. `next_offset` is set only while some type filled its `count`, and is `null` once none did. When a type's last results fill its `count` exactly, the window `next_offset` points to can hold none.
 - `search_pages`, and `search_content` with a `type`, search one type and page the same way on every version.
 - The server tells the two ways apart from BookStack's responses. On any version, a window that starts after BookStack's first 100 results, is not a single BookStack page and holds more than one type can take one extra one-result request to tell.
 - A book filter checks at most 500 results on every version. On older versions, those are the highest-ranked pages and chapters taken from each type's results.

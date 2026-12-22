@@ -209,12 +209,15 @@ function isLastSearchPage(results: SearchResult[], page: number, pageSize: numbe
 
 /**
  * Whether results follow the window [offset, offset + count) that returned `window`.
- * BookStack's total counts every match. Before v25.11 it adds up the matches of each type
- * while paging each type on its own, so results follow only if some type filled its window.
+ * BookStack's total counts every match, but before v25.11 it adds up the matches of each
+ * type while paging each type on its own, so it can count more than follow the window. So
+ * total only rules results out: results follow a full window or, when BookStack paged the
+ * window per type, one in which some type filled its share. When a type's last results fill
+ * its share exactly, this says results follow and the next window holds none.
  */
 function searchHasMore(window: SearchResult[], perType: boolean, offset: number, count: number, total?: number): boolean {
   if (total !== undefined && offset + count >= total) return false;
-  if (!perType) return total !== undefined || window.length >= count;
+  if (!perType) return window.length >= count;
   const perTypeCounts = new Map<string, number>();
   for (const result of window) perTypeCounts.set(result.type, (perTypeCounts.get(result.type) ?? 0) + 1);
   return [...perTypeCounts.values()].some((n) => n >= count);
@@ -955,12 +958,16 @@ export class BookStackClient {
     const collected: SearchResult[] = [];
     let perType = false;
     let total: number | undefined;
+    let readToEnd = false;
     for (let page = firstPage; page <= lastPage; page++) {
       const fetched = await this.fetchSearchPage(query, page, SEARCH_PAGE_MAX);
       total = fetched.total ?? total;
       perType ||= fetched.results.length > SEARCH_PAGE_MAX;
       collected.push(...fetched.results);
-      if (isLastSearchPage(fetched.results, page, SEARCH_PAGE_MAX, fetched.total)) break;
+      if (isLastSearchPage(fetched.results, page, SEARCH_PAGE_MAX, fetched.total)) {
+        readToEnd = true;
+        break;
+      }
     }
     const unique = unseenSearchResults(collected);
     const start = offset - (firstPage - 1) * SEARCH_PAGE_MAX;
@@ -981,7 +988,11 @@ export class BookStackClient {
     } else {
       results = unique.slice(start, start + count);
     }
-    return { results, total, more: searchHasMore(results, perType, offset, count, total) };
+    // In one ranked list, results follow the window whenever BookStack has pages after the
+    // last one read, even if the window is short: when the ranking shifts between requests,
+    // a result can come on two pages and is kept once.
+    const more = (!perType && !readToEnd) || searchHasMore(results, perType, offset, count, total);
+    return { results, total, more };
   }
 
   /**
