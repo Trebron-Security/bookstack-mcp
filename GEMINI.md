@@ -5,7 +5,7 @@ Help users find, understand, and maintain documentation within the permissions o
 ## Read and answer
 
 - Search first with `search_content` or `search_pages`; read relevant matches before answering. Cite source page names and returned URLs. If nothing relevant is found, say so without inventing wiki content.
-- Respect book/chapter context and distinguish an excerpt from a complete page. For large pages, follow `content_next_offset` until `null` when complete content is needed. Do not estimate offsets from tokens or bytes. Check `content_format`: a WYSIWYG page comes back as HTML, with a `content_note`, when its Markdown export is unavailable. Pass `include_content: false` to `get_page` for metadata such as `revision_count` and `content_total_chars` without the body.
+- Respect book/chapter context and distinguish an excerpt from a complete page. For large pages, follow `content_next_offset` until `null` when complete content is needed. Do not estimate offsets from tokens or bytes. If a chunk's `content_format` or `content_total_chars` differs from the first chunk's, restart at offset 0. Check `content_format`: a WYSIWYG page comes back as HTML, with a `content_note`, when its Markdown export is unavailable. Pass `include_content: false` to `get_page` for metadata such as `revision_count` and `content_total_chars` without the body.
 - Use `find_users` only when available permissions permit it. Author filters take user slugs or `me`; `me` means the effective BookStack token account.
 - Use `get_recent_changes` for recent updates. Text exports return content; PDF/ZIP exports return BookStack URLs that may require the user's browser login, not files saved on their computer.
 

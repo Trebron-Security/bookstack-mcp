@@ -13,6 +13,9 @@ const RENDERED = '<h2 id="bkmrk-steps">Steps</h2>\n<p id="bkmrk-restart">Restart
 const RAW = '<h2 id="bkmrk-steps">Steps</h2><p id="bkmrk-restart">Restart the service.</p>';
 const MARKDOWN = '# Steps\n\nRestart the service.';
 const EXPORTED = '# Runbook\n\n## Steps\n\nRestart the service.';
+const INCLUDE_RAW = '<p id="bkmrk-a">{{@7#bkmrk-x}}</p>';
+const INCLUDE_RENDERED = '<p id="bkmrk-a"><span>Included text from page 7</span></p>';
+const PAGING_NOTE = /restart at offset 0/;
 const CONTENT_KEYS = ['content', 'content_offset', 'content_returned_chars', 'content_truncated', 'content_next_offset'];
 
 type ExportMode = 'refused' | 'empty' | 'error' | 'ok';
@@ -23,6 +26,8 @@ test('pages with content never come back empty in another format', async (t) => 
   let exportMode: ExportMode = 'refused';
   // Whether the API account may change a page's editor ("change editor" permission).
   let canChangeEditor = true;
+  // Whether page create/update responses leave out raw_html, as no current BookStack does.
+  let omitRawHtml = false;
 
   const basePage = (id: number, fields: Record<string, unknown>) => ({
     id, book_id: 2, chapter_id: 0, slug: `page-${id}`, name: 'Runbook', priority: 1, draft: false, template: false,
@@ -34,6 +39,9 @@ test('pages with content never come back empty in another format', async (t) => 
     pages[2] = basePage(2, { editor: 'markdown', html: '<h1>Steps</h1><p>Restart the service.</p>', raw_html: '<h1>Steps</h1><p>Restart the service.</p>', markdown: MARKDOWN });
     pages[3] = basePage(3, { editor: 'wysiwyg', html: '', raw_html: '', markdown: '' });
     pages[4] = basePage(4, { editor: 'wysiwyg', html: '<p id="bkmrk-a"><img src="https://example.com/diagram.png" alt=""></p>', raw_html: '<p><img src="https://example.com/diagram.png" alt=""></p>', markdown: '' });
+    // Rendering expands the include tag the stored HTML holds.
+    pages[5] = basePage(5, { editor: 'wysiwyg', html: INCLUDE_RENDERED, raw_html: INCLUDE_RAW, markdown: '' });
+    pages[6] = basePage(6, { editor: 'markdown', html: '', raw_html: '', markdown: '' });
   };
   seed();
 
@@ -50,7 +58,9 @@ test('pages with content never come back empty in another format', async (t) => 
       page.raw_html = body.html;
       if (canChangeEditor) page.editor = 'wysiwyg';
     }
-    page.html = page.raw_html.replace('<p>', '<p id="bkmrk-saved">');
+    if (typeof body.markdown === 'string' || typeof body.html === 'string') {
+      page.html = page.raw_html.replace('<p>', '<p id="bkmrk-saved">');
+    }
     if (body.name) page.name = body.name;
     page.revision_count++;
     return page;
@@ -81,7 +91,8 @@ test('pages with content never come back empty in another format', async (t) => 
       if (!pageMatch[1]) {
         pages[id] = basePage(id, { editor: 'wysiwyg', html: '', raw_html: '', markdown: '', revision_count: 0, tags: body.tags ?? [] });
       }
-      res.end(JSON.stringify(save(pages[id], body)));
+      const saved = save(pages[id], body);
+      res.end(JSON.stringify(omitRawHtml ? { ...saved, raw_html: undefined } : saved));
       return;
     }
     if (pageMatch?.[1] && req.method === 'GET') {
@@ -205,6 +216,45 @@ test('pages with content never come back empty in another format', async (t) => 
       assert.deepEqual(exportCalls(), []);
     });
 
+    await t.test('a paged read that changes format part way says to restart, and the formats show it', async () => {
+      seed();
+      // The export works for the first chunk and fails for the second.
+      exportMode = 'ok';
+      const first = await call('get_page', { id: 1, limit: 20 });
+      assert.equal(first.content_format, 'markdown');
+      assert.equal(first.content, EXPORTED.slice(0, 20));
+      assert.equal(first.content_total_chars, EXPORTED.length);
+      assert.equal(first.content_next_offset, 20);
+
+      exportMode = 'error';
+      const second = await call('get_page', { id: 1, offset: first.content_next_offset, limit: 20 });
+      assert.equal(second.content_format, 'html', 'each call decides the format again');
+      assert.equal(second.content_total_chars, RENDERED.length);
+      assert.equal(second.content, RENDERED.slice(20, 40));
+      assert.match(second.content_note, /export failed/);
+      assert.match(second.content_note, PAGING_NOTE, 'a substituted later chunk says to restart');
+
+      // Restarting reads the substitute from the start; the first chunk carries no restart advice.
+      const restarted = await call('get_page', { id: 1, limit: 20 });
+      assert.equal(restarted.content_format, 'html');
+      assert.equal(restarted.content, RENDERED.slice(0, 20));
+      assert.doesNotMatch(restarted.content_note, PAGING_NOTE);
+
+      // The reverse switch, HTML then Markdown, has no note; content_format and
+      // content_total_chars differ from the first chunk's, which is what callers compare.
+      exportMode = 'ok';
+      const back = await call('get_page', { id: 1, offset: restarted.content_next_offset, limit: 20 });
+      assert.equal(back.content_format, 'markdown');
+      assert.notEqual(back.content_total_chars, restarted.content_total_chars);
+      assert.equal('content_note' in back, false);
+
+      // The offset description tells callers to compare chunks and restart.
+      const tools = (await client.listTools()).tools;
+      const offsetDescription = (tools.find(tool => tool.name === 'get_page')?.inputSchema.properties as any)?.offset?.description;
+      assert.match(offsetDescription, /content_format or content_total_chars differs/);
+      assert.match(offsetDescription, PAGING_NOTE);
+    });
+
     await t.test('include_content: false returns metadata and the content size only', async () => {
       const tools = (await client.listTools()).tools;
       assert.equal((tools.find(tool => tool.name === 'get_page')?.inputSchema.properties as any)?.include_content?.type, 'boolean');
@@ -243,27 +293,44 @@ test('pages with content never come back empty in another format', async (t) => 
       assert.equal(invalid.isError, true);
     });
 
-    await t.test('write echoes return HTML pages as HTML and Markdown pages as Markdown', async () => {
+    await t.test('write echoes return the stored source: raw for HTML pages, markdown for Markdown pages', async () => {
       seed();
       canChangeEditor = true;
       exportMode = 'refused';
       requests.length = 0;
 
       const created = await call('create_page', { name: 'Runbook', book_id: 2, html: '<p>Restart the service.</p>' });
-      assert.equal(created.content_format, 'html');
-      assert.equal(created.content, '<p id="bkmrk-saved">Restart the service.</p>');
+      assert.equal(created.content_format, 'raw');
+      assert.equal(created.content, '<p>Restart the service.</p>', 'the stored HTML, not the rendered page');
       assert.equal(created.content_total_chars, created.content.length);
-      assert.equal('content_note' in created, false, 'HTML is the page\'s own format, not a substitute');
+      assert.equal('content_note' in created, false, 'raw is the page\'s own source, not a substitute');
+      for (const field of ['html', 'markdown', 'raw_html', 'text']) assert.equal(field in created, false, field);
 
       const updated = await call('update_page', { id: 1, html: '<p>Check the health endpoint.</p>', changelog: 'Add check' });
-      assert.equal(updated.content_format, 'html');
-      assert.equal(updated.content, '<p id="bkmrk-saved">Check the health endpoint.</p>');
+      assert.equal(updated.content_format, 'raw');
+      assert.equal(updated.content, '<p>Check the health endpoint.</p>');
       assert.equal(updated.revision_count, 4);
 
-      // A name-only update of an HTML page echoes its HTML too.
+      // A name-only update of an HTML page echoes its stored HTML too.
       const renamed = await call('update_page', { id: 1, name: 'Renamed' });
-      assert.equal(renamed.content_format, 'html');
-      assert.equal(renamed.content, '<p id="bkmrk-saved">Check the health endpoint.</p>');
+      assert.equal(renamed.content_format, 'raw');
+      assert.equal(renamed.content, '<p>Check the health endpoint.</p>');
+
+      // The echo keeps an include tag as stored, so it is safe to edit and save back; the
+      // rendered HTML would have replaced the tag with a static copy of the included text.
+      const withInclude = await call('update_page', { id: 5, name: 'Includes' });
+      assert.equal(withInclude.content_format, 'raw');
+      assert.equal(withInclude.content, INCLUDE_RAW);
+      assert.equal('content_note' in withInclude, false);
+
+      // Empty pages stay empty in their own editor's format.
+      const emptyHtml = await call('update_page', { id: 3, name: 'Empty' });
+      assert.equal(emptyHtml.content_format, 'raw');
+      assert.equal(emptyHtml.content, '');
+      const emptyMarkdown = await call('update_page', { id: 6, name: 'Empty' });
+      assert.equal(emptyMarkdown.content_format, 'markdown');
+      assert.equal(emptyMarkdown.content, '');
+      assert.equal('content_note' in emptyMarkdown, false);
 
       const markdown = await call('update_page', { id: 2, markdown: 'Restart twice.' });
       assert.equal(markdown.content_format, 'markdown');
@@ -279,20 +346,31 @@ test('pages with content never come back empty in another format', async (t) => 
       assert.equal(lockedMarkdown.content, 'Now Markdown.');
 
       // Saved as HTML by such an account: the editor stays "markdown", BookStack clears the
-      // Markdown, and the HTML is echoed with a note rather than empty Markdown.
+      // Markdown, and the stored HTML is echoed with a note rather than empty Markdown.
       const lockedHtml = await call('update_page', { id: 2, html: '<p>Now HTML.</p>' });
       assert.equal(lockedHtml.editor, 'markdown');
-      assert.equal(lockedHtml.content_format, 'html');
-      assert.equal(lockedHtml.content, '<p id="bkmrk-saved">Now HTML.</p>');
+      assert.equal(lockedHtml.content_format, 'raw');
+      assert.equal(lockedHtml.content, '<p>Now HTML.</p>');
       assert.match(lockedHtml.content_note, /no Markdown source/);
+      assert.match(lockedHtml.content_note, /stored editor HTML/);
       assert.doesNotMatch(lockedHtml.content_note, /export/);
+      canChangeEditor = true;
+
+      // A response without raw_html falls back to the rendered HTML, with a note saying it is
+      // not the source to save back.
+      omitRawHtml = true;
+      const noRaw = await call('update_page', { id: 5, name: 'No raw' });
+      assert.equal(noRaw.content_format, 'html');
+      assert.equal(noRaw.content, INCLUDE_RENDERED);
+      assert.match(noRaw.content_note, /did not return this page's stored editor HTML/);
+      assert.match(noRaw.content_note, /not the stored source/);
+      omitRawHtml = false;
 
       // Short receipts are unchanged.
       const receipt = await call('update_page', { id: 1, html: '<p>Receipt.</p>', include_content: false });
       assert.equal('content' in receipt, false);
       assert.equal('content_format' in receipt, false);
       assert.equal('content_note' in receipt, false);
-      canChangeEditor = true;
     });
 
     await t.test('the page resource is labelled HTML when HTML is returned', async () => {
