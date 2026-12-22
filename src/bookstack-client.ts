@@ -93,14 +93,20 @@ function sliceContent(content: string, options?: { offset?: number; limit?: numb
 
 const MAX_EDITS = 50;
 
-// BookStack's `/search` validates `count` as an integer from 1 to 100.
-const SEARCH_MAX_COUNT = 100;
 const DAY_MS = 24 * 60 * 60 * 1000;
 /** get_recent_changes bounds, shared by the tool schema and the client. */
 export const RECENT_CHANGES_MAX_LIMIT = 100;
 export const RECENT_CHANGES_MAX_DAYS = 3650;
-// At most this many `/search` pages (of SEARCH_MAX_COUNT) are read per call.
-const RECENT_CHANGES_MAX_PAGES = 10;
+// The listing endpoint get_recent_changes reads for each content type. `all`
+// covers the same four types an unfiltered BookStack search does; shelves keep
+// search's `bookshelf` type name so URLs and callers see the same value.
+const RECENT_CHANGES_SOURCES = {
+  page: '/pages',
+  chapter: '/chapters',
+  book: '/books',
+  bookshelf: '/shelves',
+} as const;
+type RecentChangesType = keyof typeof RECENT_CHANGES_SOURCES;
 
 export interface PageEdit {
   old_text: string;
@@ -1215,79 +1221,55 @@ export class BookStackClient {
     // it does not shift a day with the MCP server's local timezone.
     const dateFilter = new Date(Date.now() - days * DAY_MS).toISOString().slice(0, 10);
 
-    // Build search query for recent changes. BookStack's search syntax uses
-    // `{updated_after:YYYY-MM-DD}` — NOT `{updated_at:>=...}` (that token does
-    // not exist, and BookStack silently ignores unknown `{...}` filters and
-    // returns the entire wiki). `/search` also does not honor a `sort` query
-    // param (sorting is `{sort_by:...}` in the query), so we sort client-side.
-    let searchQuery = `{updated_after:${dateFilter}}`;
-    if (type !== 'all') {
-      searchQuery = `{type:${type}} ${searchQuery}`;
-    }
-
-    // A filter-only search has no relevance score and BookStack adds no ORDER
-    // BY, so matches come back in storage order, not by date. Taking the first
-    // `limit` would return arbitrary changes from the window rather than the
-    // newest. So read the whole window (bounded), sort, then keep `limit`.
-    // `/search` pages with `page` (it ignores `offset`) and rejects a `count`
-    // over 100 with HTTP 422. Older BookStack versions page each entity type
-    // separately when no type is given, so one page can hold more than `count`
-    // results; the slice below keeps `returned` within `limit`.
-    const fetchPage = async (page: number) => {
-      const response = await this.client.get('/search', {
-        params: { query: searchQuery, count: SEARCH_MAX_COUNT, page }
+    // Use each type's listing endpoint, not `/search`: a filter-only search has
+    // no ORDER BY, so finding the newest meant reading the whole window (many
+    // count=100 pages against the shared token's rate limit). Listing endpoints
+    // sort and filter in the database, and `filter[updated_at:gte]` is the same
+    // `updated_at >= date` test as `{updated_after:}`. Each type's first `limit`
+    // rows are exactly its newest, so the newest `limit` overall are among them:
+    // one request per type, four for `all`, whatever the window holds. BookStack
+    // ignores unknown filter fields (returning everything); all four endpoints
+    // list `updated_at`. As with search, draft pages are visible only to the
+    // API user who owns them.
+    const types: RecentChangesType[] = type === 'all'
+      ? ['page', 'chapter', 'book', 'bookshelf']
+      : [type];
+    const lists = await Promise.all(types.map(async (entityType) => {
+      const response = await this.client.get(RECENT_CHANGES_SOURCES[entityType], {
+        params: { count: limit, sort: '-updated_at', 'filter[updated_at:gte]': dateFilter }
       });
       const data = response.data;
-      const results: SearchResult[] = Array.isArray(data?.data) ? data.data : Array.isArray(data) ? data : [];
-      return { results, total: typeof data?.total === 'number' ? data.total : undefined };
-    };
-    const first = await fetchPage(1);
-    const total = first.total ?? first.results.length;
-    const pages = Math.min(Math.ceil(total / SEARCH_MAX_COUNT), RECENT_CHANGES_MAX_PAGES);
-    const rest = await Promise.all(
-      Array.from({ length: Math.max(0, pages - 1) }, (_, i) => fetchPage(i + 2))
-    );
-    // Without an ORDER BY, consecutive pages are not guaranteed to be disjoint;
-    // de-duplicate so a repeated item cannot crowd out another.
-    const matches = new Map<string, SearchResult>();
-    for (const result of [first, ...rest].flatMap((page) => page.results)) {
-      matches.set(`${result.type}:${result.id}`, result);
-    }
-    const newest = [...matches.values()]
+      const items: any[] = Array.isArray(data?.data) ? data.data : [];
+      return {
+        entityType,
+        total: typeof data?.total === 'number' ? data.total : items.length,
+        // Listing rows carry no content, but strip defensively so a full body
+        // can never land in this compact list (use get_page for content).
+        items: items.map(({ html: _h, markdown: _m, text: _t, raw_html: _r, ...meta }) =>
+          ({ ...meta, type: entityType }) as SearchResult)
+      };
+    }));
+    const newest = lists
+      .flatMap((list) => list.items)
       .sort((a, b) => String(b.updated_at ?? '').localeCompare(String(a.updated_at ?? '')))
       .slice(0, limit);
 
-    // Use the search response data as-is — callers fetch full details via
-    // get_page/get_book/get_chapter if needed. URL enhancement resolves a book
-    // slug per item, but getBookSlug bulk-warms its cache once, so this is +1
-    // request, not the per-item N+1 it would otherwise be.
-    const enhancedResults = await Promise.all(
-      newest.map(async (result: SearchResult) => {
-        const url = await this.generateContentUrl(result);
-        const preview = result.preview_content?.content;
-        const out: any = { ...result, url };
-        if (preview) {
-          out.content_preview = preview.length > 200 ? `${preview.substring(0, 200)}...` : preview;
-        }
-        return out;
-      })
+    // URL enhancement resolves a book slug per page/chapter, but getBookSlug
+    // bulk-warms its shared cache once, so this is +1 request at most, not N+1.
+    const results = await Promise.all(
+      newest.map(async (item) => ({ ...item, url: await this.generateContentUrl(item) }))
     );
 
     const out: any = {
       date_threshold: dateFilter,
       type,
-      // The true match count for the window; results holds the newest `limit`.
-      total,
-      returned: enhancedResults.length,
-      results: enhancedResults
+      // The match count for the window; results holds the newest `limit`.
+      total: lists.reduce((sum, list) => sum + list.total, 0),
+      returned: results.length,
+      results
     };
-    if (matches.size < total) {
-      // Not every match was read (more than RECENT_CHANGES_MAX_PAGES pages, or
-      // pages overlapped), so the results are the newest of those read, not
-      // necessarily the newest in the window. Say so rather than imply otherwise.
-      out.complete = false;
-      out.scanned = matches.size;
-      out.note = 'Not every match could be read, so these may not be the newest. Use a smaller days value.';
+    if (type === 'all') {
+      out.totals = Object.fromEntries(lists.map((list) => [list.entityType, list.total]));
     }
     return out;
   }

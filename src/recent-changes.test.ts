@@ -5,62 +5,57 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
-type Item = { type: string; id: number; name: string; slug: string; book_id: number; updated_at: string };
+type Row = { id: number; name: string; slug: string; book_id?: number; updated_at: string; [key: string]: unknown };
+type Listing = '/api/pages' | '/api/chapters' | '/api/books' | '/api/shelves';
 
-// Items in storage (id) order. Higher ids are newer, so the newest items sit on
-// the last search page, as they would in a wiki where old pages were edited
-// less recently than new ones.
-function items(count: number, type = 'page', firstId = 1): Item[] {
-  return Array.from({ length: count }, (_, i) => {
-    const id = firstId + i;
-    return {
-      type, id, name: `${type} ${id}`, slug: `${type}-${id}`, book_id: 2,
-      updated_at: new Date(Date.UTC(2026, 0, 1) + id * 60_000).toISOString()
-    };
-  });
-}
+const MINUTE = 60_000;
+const DAY = 86_400_000;
+const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
+const utcDate = (days: number) => new Date(Date.now() - days * DAY).toISOString().slice(0, 10);
+const row = (id: number, prefix: string, updated: number, extra: Partial<Row> = {}): Row =>
+  ({ id, name: `${prefix} ${id}`, slug: `${prefix}-${id}`, updated_at: ago(updated), ...extra });
 
-const utcDate = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10);
+// Every page belongs to book 2, which is older than any window used here, so
+// the slug warm finds it but a filtered /books listing does not.
+const HANDBOOK = row(2, 'handbook', 400 * DAY, { slug: 'handbook' });
 
-test('get_recent_changes validates its numbers, filters by date and returns the newest matches', async (t) => {
-  // Emulates BookStack's /api/search: `count` must be an integer 1..100 (422
-  // otherwise), paging is by `page`, `offset` is ignored, and a filter-only
-  // search comes back in storage order.
-  let dataset: Item[] = [];
-  let mode: 'single' | 'perType' | 'overlap' = 'single';
-  const searches: URLSearchParams[] = [];
+test('get_recent_changes validates its numbers and returns the newest items from the listing endpoints', async (t) => {
+  // Emulates BookStack's ListingResponseBuilder: `filter[field:op]` only on
+  // listed fields (others are silently ignored), `sort` with a +/- prefix
+  // (unknown names fall back to id), count clamped to 1..500, then offset. Rows
+  // are stored in id order, which is not date order.
+  const fields = new Set(['id', 'name', 'slug', 'book_id', 'updated_at']);
+  const ops: Record<string, (a: number, b: number) => boolean> = {
+    eq: (a, b) => a === b, gt: (a, b) => a > b, gte: (a, b) => a >= b, lt: (a, b) => a < b, lte: (a, b) => a <= b
+  };
+  const value = (field: string, raw: unknown) =>
+    field.endsWith('_at') ? Date.parse(String(raw)) : Number(raw);
+  const data: Record<Listing, Row[]> = { '/api/pages': [], '/api/chapters': [], '/api/books': [HANDBOOK], '/api/shelves': [] };
+  const requests: { path: string; params: URLSearchParams }[] = [];
   const api = createServer((req, res) => {
     res.setHeader('Content-Type', 'application/json');
     const url = new URL(req.url!, 'http://localhost');
-    if (url.pathname === '/api/books') {
-      res.end(JSON.stringify({ data: [{ id: 2, slug: 'book' }], total: 1 }));
-      return;
-    }
-    if (url.pathname !== '/api/search') {
+    requests.push({ path: url.pathname, params: url.searchParams });
+    const rows = data[url.pathname as Listing];
+    if (!rows) {
       res.writeHead(404).end('{}');
       return;
     }
-    searches.push(url.searchParams);
-    const count = Number(url.searchParams.get('count') ?? 20);
-    const page = Number(url.searchParams.get('page') ?? 1);
-    if (!Number.isInteger(count) || count < 1 || count > 100 || !Number.isInteger(page) || page < 1) {
-      res.writeHead(422).end(JSON.stringify({ error: { code: 422, message: 'The given data was invalid.' } }));
-      return;
+    let matched = [...rows];
+    for (const [key, raw] of url.searchParams) {
+      const filter = /^filter\[([^:\]]+)(?::([a-z]+))?\]$/.exec(key);
+      if (!filter || !fields.has(filter[1])) continue;
+      const field = filter[1];
+      const op = ops[filter[2] ?? 'eq'] ?? ops.eq;
+      matched = matched.filter(item => op(value(field, item[field]), value(field, raw)));
     }
-    let data: Item[];
-    if (mode === 'perType') {
-      // Older BookStack versions page each entity type separately for an
-      // unfiltered search and merge them, so a page can exceed `count`.
-      const types = [...new Set(dataset.map(item => item.type))];
-      data = types.flatMap(type =>
-        dataset.filter(item => item.type === type).slice((page - 1) * count, page * count));
-    } else if (mode === 'overlap') {
-      // Without an ORDER BY, pages are not guaranteed to be disjoint.
-      data = dataset.slice(0, count);
-    } else {
-      data = dataset.slice((page - 1) * count, page * count);
-    }
-    res.end(JSON.stringify({ data, total: dataset.length }));
+    const sort = url.searchParams.get('sort') ?? '';
+    const sortField = fields.has(sort.replace(/^[+\- ]+/, '')) ? sort.replace(/^[+\- ]+/, '') : 'id';
+    const direction = sort.startsWith('-') ? -1 : 1;
+    matched.sort((a, b) => direction * (value(sortField, a[sortField]) - value(sortField, b[sortField])));
+    const count = Math.max(Math.min(Number(url.searchParams.get('count') ?? 100), 500), 1);
+    const offset = Math.max(Number(url.searchParams.get('offset') ?? 0), 0);
+    res.end(JSON.stringify({ data: matched.slice(offset, offset + count), total: matched.length }));
   });
   await new Promise<void>(resolve => api.listen(0, '127.0.0.1', resolve));
   const env = Object.fromEntries(Object.entries(process.env).filter((e): e is [string, string] => typeof e[1] === 'string'));
@@ -75,8 +70,11 @@ test('get_recent_changes validates its numbers, filters by date and returns the 
     },
     stderr: 'pipe'
   });
+  // The date-filtered listing requests of the last call (the book-slug warm
+  // is an unfiltered /books listing and is not counted).
+  const listed = () => requests.filter(r => r.params.has('filter[updated_at:gte]'));
   const recent = async (args: Record<string, unknown>) => {
-    searches.length = 0;
+    requests.length = 0;
     const result = await client.callTool({ name: 'get_recent_changes', arguments: args });
     assert.notEqual(result.isError, true, JSON.stringify(result));
     return JSON.parse((result.content as any[])[0].text);
@@ -92,7 +90,7 @@ test('get_recent_changes validates its numbers, filters by date and returns the 
       assert.equal(props.days.minimum, 1);
       assert.equal(props.days.maximum, 3650);
 
-      searches.length = 0;
+      requests.length = 0;
       for (const args of [
         { limit: -1 }, { limit: 0 }, { limit: 1.5 }, { limit: 101 }, { limit: 'abc' },
         { days: -1 }, { days: 0 }, { days: 2.5 }, { days: 3651 }, { days: 1e9 }, { days: 'abc' }
@@ -100,76 +98,91 @@ test('get_recent_changes validates its numbers, filters by date and returns the 
         const result = await client.callTool({ name: 'get_recent_changes', arguments: args });
         assert.equal(result.isError, true, `${JSON.stringify(args)} must be rejected`);
       }
-      assert.equal(searches.length, 0, 'invalid arguments must not reach BookStack');
+      assert.equal(requests.length, 0, 'invalid arguments must not reach BookStack');
     });
 
-    await t.test('sends a valid updated_after date and type filter', async () => {
-      dataset = items(3);
-      mode = 'single';
-      for (const [args, days, prefix] of [
-        [{}, 30, ''],
-        [{ type: 'page', days: '7', limit: '2' }, 7, '{type:page} '],
-        [{ type: 'chapter', days: 3650 }, 3650, '{type:chapter} '],
-        [{ days: 1, limit: 100 }, 1, '']
+    await t.test('sends one sorted, date-filtered listing request per type and never searches', async () => {
+      for (const [args, days, count, paths] of [
+        [{}, 30, '20', ['/api/books', '/api/chapters', '/api/pages', '/api/shelves']],
+        [{ type: 'page', days: '7', limit: '2' }, 7, '2', ['/api/pages']],
+        [{ type: 'chapter', days: 3650 }, 3650, '20', ['/api/chapters']],
+        [{ type: 'book', days: 1, limit: 100 }, 1, '100', ['/api/books']]
       ] as const) {
         const before = utcDate(days);
         const out = await recent(args);
         const after = utcDate(days);
         assert.match(out.date_threshold, /^\d{4}-\d{2}-\d{2}$/);
         assert.ok([before, after].includes(out.date_threshold), `${out.date_threshold} is not ${days} days ago`);
-        assert.equal(searches[0].get('query'), `${prefix}{updated_after:${out.date_threshold}}`);
+        assert.deepEqual(listed().map(r => r.path).sort(), [...paths]);
+        for (const { params } of listed()) {
+          assert.deepEqual([...params.keys()].sort(), ['count', 'filter[updated_at:gte]', 'sort']);
+          assert.equal(params.get('filter[updated_at:gte]'), out.date_threshold);
+          assert.equal(params.get('sort'), '-updated_at');
+          assert.equal(params.get('count'), count);
+        }
+        assert.equal(requests.some(r => r.path === '/api/search'), false);
       }
     });
 
-    await t.test('pages by page number and returns the newest limit across the window', async () => {
-      dataset = items(250);
-      mode = 'single';
-      const out = await recent({ limit: 5 });
-      assert.deepEqual(searches.map(params => params.get('page')).sort(), ['1', '2', '3']);
-      for (const params of searches) {
-        assert.equal(params.get('count'), '100');
-        assert.equal(params.has('offset'), false);
-      }
-      assert.deepEqual(out.results.map((r: Item) => r.id), [250, 249, 248, 247, 246]);
-      assert.equal(out.total, 250);
+    await t.test('returns the exact newest items of a large window in one request per type', async () => {
+      // 1,500 pages in the window, stored so date order is scattered across
+      // storage order, plus older pages outside it.
+      data['/api/pages'] = [
+        ...Array.from({ length: 1500 }, (_, i) =>
+          row(i + 1, 'page', (((i + 1) * 37) % 1500 + 1) * 10 * MINUTE, { book_id: 2 })),
+        ...Array.from({ length: 10 }, (_, i) => row(1501 + i, 'page', (40 + i) * DAY, { book_id: 2 }))
+      ];
+      data['/api/chapters'] = [];
+      data['/api/shelves'] = [];
+      const newest = [...data['/api/pages']]
+        .sort((a, b) => b.updated_at.localeCompare(a.updated_at))
+        .slice(0, 5)
+        .map(item => item.id);
+      assert.ok(newest.some(id => id > 100), 'the newest are not all in the first stored rows');
+
+      const out = await recent({ type: 'page', limit: 5 });
+      assert.equal(listed().length, 1);
+      assert.deepEqual(out.results.map((r: Row) => r.id), newest);
+      assert.equal(out.total, 1500, 'pages older than the window are not counted');
       assert.equal(out.returned, 5);
-      assert.equal(out.results[0].url.endsWith('/books/book/page/page-250'), true);
-      assert.equal(out.complete, undefined);
-      assert.equal(out.scanned, undefined);
+      assert.equal(out.results[0].type, 'page');
+      assert.equal(out.results[0].url.endsWith(`/books/handbook/page/page-${newest[0]}`), true);
+      for (const key of ['complete', 'scanned', 'note', 'totals']) assert.equal(key in out, false, key);
 
-      dataset = items(40);
-      const small = await recent({ limit: 100 });
-      assert.equal(searches.length, 1, 'a window that fits in one page needs one request');
-      assert.equal(small.returned, 40);
-      assert.equal(small.results[0].id, 40);
+      const all = await recent({ limit: 2 });
+      assert.equal(listed().length, 4);
+      assert.deepEqual(all.results.map((r: Row) => r.id), newest.slice(0, 2));
+      assert.equal(all.total, 1500);
+      assert.deepEqual(all.totals, { page: 1500, chapter: 0, book: 0, bookshelf: 0 });
+
+      data['/api/pages'] = data['/api/pages'].filter(item => item.id <= 3 || item.id > 1500);
+      const few = await recent({ type: 'page', limit: 100 });
+      assert.deepEqual(few.results.map((r: Row) => r.id).sort(), [1, 2, 3]);
+      assert.equal(few.total, 3);
     });
 
-    await t.test('keeps returned within limit when BookStack pages each type separately', async () => {
-      dataset = [...items(120, 'page', 1), ...items(90, 'chapter', 1000)];
-      mode = 'perType';
-      const out = await recent({ limit: 3 });
-      assert.equal(out.returned, 3);
-      assert.deepEqual(out.results.map((r: Item) => `${r.type}:${r.id}`), ['chapter:1089', 'chapter:1088', 'chapter:1087']);
-      assert.equal(out.total, 210);
-      assert.equal(out.complete, undefined);
-    });
+    await t.test('merges the types newest first, keeps limit and returns compact rows with URLs', async () => {
+      data['/api/pages'] = [
+        row(10, 'page', 1 * DAY, { book_id: 2, text: 'body text', html: '<p>body</p>' }),
+        row(11, 'page', 5 * DAY, { book_id: 2 })
+      ];
+      data['/api/chapters'] = [row(20, 'chapter', 2 * MINUTE, { book_id: 2 }), row(21, 'chapter', 45 * DAY, { book_id: 2 })];
+      data['/api/books'] = [HANDBOOK, row(30, 'book', 3 * DAY)];
+      data['/api/shelves'] = [row(40, 'shelf', 2 * DAY)];
 
-    await t.test('bounds the pages read and says when the window was not fully read', async () => {
-      dataset = items(1500);
-      mode = 'single';
-      const out = await recent({ limit: 2 });
-      assert.equal(searches.length, 10);
-      assert.equal(out.total, 1500);
-      assert.equal(out.returned, 2);
-      assert.equal(out.complete, false);
-      assert.equal(out.scanned, 1000);
-      assert.match(out.note, /smaller days/);
+      const out = await recent({ limit: 4 });
+      assert.deepEqual(out.results.map((r: Row) => `${r.type}:${r.id}`), ['chapter:20', 'page:10', 'bookshelf:40', 'book:30']);
+      assert.deepEqual(out.results.map((r: Row) => new URL(r.url as string).pathname), [
+        '/books/handbook/chapter/chapter-20', '/books/handbook/page/page-10', '/shelves/shelf-40', '/books/book-30'
+      ]);
+      assert.equal(out.returned, 4);
+      assert.equal(out.total, 5);
+      assert.deepEqual(out.totals, { page: 2, chapter: 1, book: 1, bookshelf: 1 });
+      assert.equal('text' in out.results[1], false);
+      assert.equal('html' in out.results[1], false);
 
-      dataset = items(150);
-      mode = 'overlap';
-      const overlapped = await recent({});
-      assert.equal(overlapped.complete, false);
-      assert.equal(overlapped.scanned, 100);
+      const books = await recent({ type: 'book', days: 500 });
+      assert.deepEqual(books.results.map((r: Row) => r.id), [30, 2]);
     });
   } finally {
     await client.close();
