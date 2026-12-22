@@ -369,6 +369,16 @@ export function mergeTags(current: Tag[], changes: TagChanges): { tags: Tag[]; n
   return { tags, notFound };
 }
 
+/** BookStack trims names on save; compare them the way a reader would. */
+function sameEntityName(a: unknown, b: string): boolean {
+  return typeof a === 'string' && a.trim().toLowerCase() === b.trim().toLowerCase();
+}
+
+// 500 is BookStack's default API_MAX_ITEM_COUNT. 20 pages covers 10,000 chapters
+// in one book at that size; past that the duplicate check stops rather than loop on.
+const CHAPTER_LIST_PAGE_SIZE = 500;
+const CHAPTER_LIST_MAX_PAGES = 20;
+
 /** Whether a page's stored source is Markdown rather than HTML. */
 function hasMarkdownSource(page: any): boolean {
   // Stored Markdown is the source whenever it is present: BookStack clears it on any
@@ -1234,9 +1244,13 @@ export class BookStackClient {
     };
   }
 
-  async getBook(id: number): Promise<any> {
+  async getBook(id: number, options?: { includeContents?: boolean }): Promise<any> {
     const response = await this.client.get(`/books/${id}`);
-    return this.enhanceBookResponse(response.data);
+    const book = this.enhanceBookResponse(response.data);
+    // BookStack always returns the whole contents tree; dropping it here only
+    // shrinks the tool response, for callers that want the metadata or tags.
+    if (options?.includeContents === false) delete book.contents;
+    return book;
   }
 
   async getPages(options?: {
@@ -1413,12 +1427,62 @@ export class BookStackClient {
     description?: string;
     description_html?: string;
     tags?: Tag[];
-  }): Promise<any> {
+  }, options?: { allowDuplicate?: boolean }): Promise<any> {
     if (!this.enableWrite) {
       throw new PublicError('Write operations are disabled. Set BOOKSTACK_ENABLE_WRITE=true to enable.');
     }
-    const response = await this.client.post('/chapters', data);
-    return await this.enhanceChapterResponse(response.data);
+    // BookStack allows any number of chapters with one name in a book. A retried or
+    // repeated create therefore adds a second chapter, and pages then get split
+    // between the two. Check first unless the caller asked for a duplicate. Creates in
+    // one book run one at a time through this process, so two calls can't both pass
+    // the check; the key's "chapter-create:" prefix keeps it apart from item edit locks.
+    return await withEditLock(`${this.baseUrl}#chapter-create:${data.book_id}`, async () => {
+      if (!options?.allowDuplicate) {
+        const existing = await this.findChapterByName(data.book_id, data.name);
+        if (existing) {
+          const { url } = await this.enhanceChapterResponse(existing);
+          throw new PublicError(
+            `Book ${data.book_id} already has a chapter named ${JSON.stringify(existing.name)} ` +
+            `(chapter id ${existing.id}, ${url}). Nothing was created. Use that chapter, ` +
+            `or pass allow_duplicate: true to create another chapter with the same name.`
+          );
+        }
+      }
+      const response = await this.client.post('/chapters', data);
+      return await this.enhanceChapterResponse(response.data);
+    });
+  }
+
+  /** The book's first chapter with this name, ignoring case and surrounding spaces. */
+  private async findChapterByName(bookId: number, name: string): Promise<Chapter | undefined> {
+    let offset = 0;
+    let total: unknown;
+    for (let page = 0; page < CHAPTER_LIST_MAX_PAGES; page++) {
+      let response;
+      try {
+        response = await this.client.get('/chapters', {
+          params: { 'filter[book_id]': bookId, count: CHAPTER_LIST_PAGE_SIZE, offset }
+        });
+      } catch (error) {
+        // Say what did not happen: the create is never sent when this check fails.
+        const reason = safeError(error, 'BookStack request failed').message.replace(/\.$/, '');
+        throw new PublicError(`Could not list book ${bookId}'s chapters to check for one with the same name: ${reason}. Nothing was created.`);
+      }
+      const chapters: Chapter[] = Array.isArray(response.data?.data) ? response.data.data : [];
+      const match = chapters.find(chapter =>
+        (chapter?.book_id === undefined || Number(chapter.book_id) === bookId) && sameEntityName(chapter?.name, name));
+      if (match) return match;
+      offset += chapters.length;
+      total = response.data?.total;
+      // An instance can set a lower API_MAX_ITEM_COUNT, so a page shorter than the
+      // count asked for is not the end of the list; the total says where it ends.
+      const done = typeof total === 'number' ? offset >= total : chapters.length < CHAPTER_LIST_PAGE_SIZE;
+      if (done || chapters.length === 0) return undefined;
+    }
+    throw new PublicError(
+      `Book ${bookId} has ${typeof total === 'number' ? total : `more than ${offset}`} chapters and only the first ` +
+      `${offset} were checked for one with the same name. Nothing was created. Pass allow_duplicate: true to create the chapter without the check.`
+    );
   }
 
   async updateBook(id: number, data: {

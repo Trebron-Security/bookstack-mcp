@@ -28,7 +28,7 @@ These 24 tools are registered in read-only mode. BookStack permissions can still
 |---|---|
 | `search_content` | Full-text search: `query`, optional `type`, `book_id`, `count`, `offset` |
 | `search_pages` | Page search: `query`, optional `book_id`, `count`, `offset` |
-| `get_books` / `get_book` | List books with pagination/filter/sort; read one by `id` |
+| `get_books` / `get_book` | List books with pagination/filter/sort; read one by `id`, with its contents tree unless `include_contents: false` ([details](#read-a-books-details)) |
 | `get_pages` / `get_page` | List by book/chapter; read one in a selected format with content pagination, or its metadata only with `include_content: false` |
 | `get_chapters` / `get_chapter` | List chapters, optionally by `book_id`; read one by `id` |
 | `get_shelves` / `get_shelf` | List shelves; read a shelf and its books |
@@ -51,7 +51,7 @@ These 25 tools appear only when [write-mode requirements](CONFIGURATION.md#crede
 | Tool | Purpose / important behavior |
 |---|---|
 | `create_book` / `update_book` / `delete_book` | Manage books; deletion goes to the recycle bin |
-| `create_chapter` / `update_chapter` / `delete_chapter` | Manage chapters, move via `book_id`, reorder via `priority` |
+| `create_chapter` / `update_chapter` / `delete_chapter` | Manage chapters, move via `book_id`, reorder via `priority`; create refuses a name the book already has unless `allow_duplicate: true` ([details](#create-a-chapter)) |
 | `create_page` / `update_page` / `delete_page` | Manage page source, location, order (`priority`), tags, and revision summary; create/update support optional short receipts (see below) |
 | `replace_in_page` | Replace one exact occurrence of text in a page's stored source, without resending the page |
 | `create_shelf` / `update_shelf` / `delete_shelf` | Manage shelf metadata and book membership |
@@ -116,6 +116,16 @@ BookStack before v25.11 searches each content type separately, pages each type's
 - `search_pages`, and `search_content` with a `type`, search one type and page the same way on every version.
 - The server tells the two ways apart from BookStack's responses. On any version, a window that starts after BookStack's first 100 results, is not a single BookStack page and holds more than one type can take one extra one-result request to tell.
 - A book filter checks at most 500 results on every version. On older versions, those are the highest-ranked pages and chapters taken from each type's results.
+
+### Read a book's details
+
+`get_book` returns the book with `contents`: every chapter and page in it, with their metadata. That is large for a big book. To read only the book's name, `description`, `description_html`, tags and other metadata, call `get_book` with:
+
+```json
+{"id": 12, "include_contents": false}
+```
+
+Omitting `include_contents` or passing `true` includes `contents`. BookStack still sends the whole book to the server; the option only leaves `contents` out of the tool response. To list part of a large book, use `get_chapters` or `get_pages` with its `book_id`.
 
 ### Read a large page
 
@@ -221,7 +231,7 @@ To add or remove some tags and keep the rest, call `update_tags` with the item's
 - Only the tags are sent. Page content and editor source, names, descriptions, locations, and a shelf's books are unchanged. As with any page update, BookStack increases the page's `revision_count`.
 - Writes from this server to the same item run one at a time: `update_tags` waits for other `update_tags` calls and for `update_book`, `update_chapter`, or `update_shelf` on that item, and on pages for every other page write. So a parallel call from this server cannot slip in between the read and the save and lose tags. Another BookStack client can still save in between; on pages, a `revision_count` jump of more than one adds a `warning`. If BookStack answers the save with HTTP 429, the server waits, reads the tags again, and reapplies the change, up to three attempts.
 
-To replace the whole list instead, send `tags` to `update_page`, `update_book`, `update_chapter`, or `update_shelf`:
+To replace the whole list instead, read the existing tags (for a book, `get_book` with `include_contents: false` is enough), then send the complete list as `tags` to `update_page`, `update_book`, `update_chapter`, or `update_shelf`:
 
 ```json
 {"id": 42, "tags": [{"name": "Environment", "value": "Production"}, {"name": "Reviewed", "value": ""}]}
@@ -254,6 +264,21 @@ To move into a chapter, provide that chapter's ID and its book ID. `priority` is
 Without `priority`, BookStack adds the page after its siblings, or where the book's automatic sort rule puts it. The priority orders the page among the chapter's pages, or among the book's top-level pages and chapters. Pages with the same priority have no defined order between them, so give the new page a lower priority than the page that is first now (renumber the others with `update_page` if that one is already `0`).
 
 BookStack v23.08+ applies `priority` on create. If the created page has another priority, the response starts with a `warning`; the page was created, so do not create it again. There are two known causes, and `update_page` cannot set the priority in either case: the book has an automatic sort rule, which renumbers its contents after every save, or BookStack is older than v23.08, which ignores `priority` on page writes.
+
+### Create a chapter
+
+BookStack lets one book hold several chapters with the same name, so a repeated or retried create can add a second chapter and split pages between the two. To prevent that, `create_chapter` lists the book's chapters first and refuses a name that is already in use, ignoring case and spaces at either end:
+
+```json
+{"book_id": 12, "name": "Runbooks"}
+```
+
+If the book has a "Runbooks" chapter, the call fails, nothing is created, and the error gives that chapter's `id` and `url` so you can use it instead. To create a second chapter with the same name on purpose, add `"allow_duplicate": true`; that skips the check.
+
+- The check sees only chapters the BookStack account can see. A chapter hidden from it by permissions is not found.
+- It reads up to 20 pages of the chapter list, 10,000 chapters at BookStack's default API page size. A book with more chapters than that is refused unless `allow_duplicate` is `true`. If the list can't be read, the error says so and nothing is created.
+- Creates in the same book through one server process run one at a time, so two parallel calls can't both pass the check. Another BookStack client creating the same name at the same moment can still make a duplicate.
+- `update_chapter` does not check names; renaming or moving a chapter can still give a book two chapters with one name.
 
 ## Upload a gallery image
 
