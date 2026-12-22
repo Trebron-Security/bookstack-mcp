@@ -91,7 +91,7 @@ Pass this to `search_content`. For pages in a known book, use `search_pages`:
 
 For author filters, BookStack expects a **user slug** or `me`, not a numeric user ID: `"{created_by:jane-doe}"`, `"{updated_by:me}"`, or `"{owned_by:jane-doe}"`. Use `find_users` if your account can access user lookup; otherwise obtain the slug from an administrator. Numeric author filters are rejected to avoid misleading results. `me` refers to the effective BookStack token account, which may be shared by many connector users.
 
-List pagination and content pagination are separate. To continue a list (`get_books`, `get_pages` and the other list tools), advance `offset` by the number of returned entries until the list is exhausted. To continue a search, advance `offset` by `count`, the number you asked for, and stop when fewer than `count` results come back; if a search response has a `note`, use the `offset` it gives. On BookStack before v25.11 a search can return more than `count` results, and advancing by the number returned would skip some (see [Search paging before BookStack v25.11](#search-paging-before-bookstack-v2511)). A search/list response is a preview, not the complete page body.
+List pagination and content pagination are separate. To continue a list (`get_books`, `get_pages` and the other list tools), advance `offset` by the number of returned entries until the list is exhausted. To continue a search, pass the response's `next_offset` as `offset` until it is `null` (see [Search results](#search-results)), rather than advancing by the number returned: on BookStack before v25.11 a search can return more than `count` results, and that would skip some (see [Search paging before BookStack v25.11](#search-paging-before-bookstack-v2511)). A search/list response is a preview, not the complete page body.
 
 ### Search results
 
@@ -101,13 +101,14 @@ Both search tools put a summary ahead of the results, for example (shortened):
 {"search_query": "vpn", "search_url": "https://wiki.example.com/search?term=vpn", "total": 57, "returned": 10, "next_offset": 10, "results": [{"id": 42, "name": "VPN setup", "slug": "vpn-setup", "book_id": 12, "url": "https://wiki.example.com/books/network/page/vpn-setup", "type": "page", "tags": [], "book": {"id": 12, "name": "Network", "slug": "network"}, "content_preview": "...install the VPN client, then import the profile from the..."}]}
 ```
 
-- `total` is BookStack's count of the query's matches, not the number returned; `returned` is the number of results in this response. When a book filter is applied by checking the whole wiki's results ([Search within a book](#search-within-a-book)), BookStack's count covers the whole wiki, so `total` is given only once every match has been checked, as the number found in the book.
-- To continue a search, pass `next_offset` as `offset`. It is `null` when no more results follow, and when a book filter stopped at its 500-result limit (`truncated`), since paging on would check the same results.
+- `total` is BookStack's count of the query's matches, not the number returned; with a book filter it counts the matches in the book. `returned` is the number of results in this response. `total` is left out only when the count is not known, as can happen with a book filter before BookStack v26.09 ([Search within a book](#search-within-a-book)).
+- To continue a search, pass `next_offset` as `offset`. It is `null` when no more results can be reached by paging.
 - Each result keeps the fields BookStack sends, such as `id`, `name`, `slug`, `type`, `book_id`, `chapter_id`, `created_at`, `updated_at` and `tags`, and from BookStack v24.12 the parent `book` and, for a page in a chapter, `chapter` (`id`, `name`, `slug`).
 - `url` is the link BookStack gives the result, so it follows BookStack's own `APP_URL` setting. BookStack before v21.12 sends none; then one is built from `BOOKSTACK_BASE_URL`, as other tools build theirs, so search links differ from theirs only where `BOOKSTACK_BASE_URL` is not BookStack's `APP_URL`.
 - `content_preview` is BookStack's search preview as plain text: about 260 characters of the item's text around the matched terms, with the highlighting removed, references such as `&amp;` decoded and whitespace collapsed, then cut at words to about 200 characters, with `...` marking each cut. The cut keeps the first matched term and up to 32 characters after it, so when BookStack's preview ends near that term, the text kept ends there and starts with `...`. A result with no text, such as a book without a description, has none, and neither does any result from BookStack before v21.12. BookStack's `preview_html` is not passed on; its name part repeats `name`.
+- Every search returns results in this shape: a search of the whole wiki, BookStack's book search, and the older versions' scan described below.
 
-`get_recent_changes` shapes its results the same way. Its search has no terms, so there each `content_preview` is the start of the item's text.
+`get_recent_changes` does not search; its items are list rows without `content_preview` (see [Read tools](#read-tools)).
 
 ### Search within a book
 
@@ -119,12 +120,13 @@ Pass `book_id` to `search_pages` for pages, or to `search_content` for pages and
 
 BookStack's general search ignores a `{book_id:...}` term and searches the whole wiki, so the server takes the term out of the query and scopes the search itself. The response says so in `book_filter`, placed ahead of the results. Its `search_query` is the query without the term.
 
-On **BookStack v26.09 and later**, the server sends the search to BookStack's book search (`GET /api/search/book/{id}`), which searches only that book's pages and chapters, so every match in the book can be reached by paging. `book_filter` is just `{"book_id": 12}`.
+On **BookStack v26.09 and later**, the server sends the search to BookStack's book search (`GET /api/search/book/{id}`), which searches only that book's pages and chapters, so every match in the book can be reached by paging. `book_filter` is just `{"book_id": 12}`, and `total` is BookStack's count of matches in the book.
 
 On **earlier versions**, which have no book search, BookStack answers that request with HTTP 404, one extra request per search. The server then reads BookStack's ranked results for the whole wiki 100 at a time and keeps the ones in that book, stopping once it has enough or after checking 500, for example `"book_filter": {"book_id": 12, "scanned": 200}`:
 
 - `scanned` is how many results from the whole wiki were checked. Every returned result is in the book.
-- `truncated: true`, with a `note`, means 500 results were checked without finding enough results in the book, so matches there that rank lower may be missing. Add more specific search terms rather than paging further.
+- `truncated: true`, with a `note`, means 500 results were checked without finding enough results in the book, so matches there that rank lower may be missing. `next_offset` is then `null`, since paging on would check the same results. Add more specific search terms rather than paging further.
+- BookStack's own count covers the whole wiki, so `total` is given only once the scan has checked every match, as the number found in the book.
 
 On every version:
 
