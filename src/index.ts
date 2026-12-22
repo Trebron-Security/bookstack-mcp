@@ -168,7 +168,8 @@ function registerResources(server: McpServer, client: BookStackClient): void {
       return {
         contents: [{
           uri: uri.href,
-          mimeType: "text/markdown",
+          // An HTML page whose Markdown export is unavailable comes back as HTML.
+          mimeType: page.content_format === "html" ? "text/html" : "text/markdown",
           text: page.content ?? ""
         }, {
           uri: `${uri.href}#metadata`,
@@ -181,6 +182,8 @@ function registerResources(server: McpServer, client: BookStackClient): void {
             url: page.url,
             word_count: page.word_count,
             updated_at: page.updated_at,
+            content_format: page.content_format,
+            content_note: page.content_note,
             content_truncated: page.content_truncated,
             content_total_chars: page.content_total_chars
           })
@@ -322,19 +325,21 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
   readTool(
     "get_page",
     {
-      description: "Get a page. Returns one format (default markdown); use offset/limit + content_next_offset to paginate large pages.",
+      description: "Get a page. Returns one format (default markdown); use offset/limit + content_next_offset to paginate large pages. If markdown or text is unavailable for a page that has content, its rendered HTML is returned instead: check content_format and content_note. Pass include_content: false for metadata and content_total_chars without the body.",
       inputSchema: {
         id: z.coerce.number().min(1),
         format: z.enum(["markdown", "html", "text", "raw"]).optional().describe("Which content format to return. Defaults to markdown. 'html' is the rendered page as readers see it (includes resolved, content filtering applied); 'raw' is the stored editor HTML. 'text' is BookStack's plain-text export, starting with the page name. To edit a page, check its 'editor' field: for HTML (WYSIWYG) pages read 'raw' and send it back as update_page.html; for Markdown pages read 'markdown' and send it back as update_page.markdown, because saving html clears the stored Markdown source."),
-        offset: z.coerce.number().min(0).optional().describe("Character offset into the content to start from (default 0)"),
-        limit: z.coerce.number().min(1).max(200000).optional().describe("Max characters of content to return (default 50000)")
+        offset: z.coerce.number().min(0).optional().describe("Character offset into the content to start from (default 0). For the next chunk, pass content_next_offset with the same format. If a chunk's content_format or content_total_chars differs from the first chunk's, the page changed or came back in another format: restart at offset 0."),
+        limit: z.coerce.number().min(1).max(200000).optional().describe("Max characters of content to return (default 50000)"),
+        include_content: z.boolean().optional().describe("Defaults to true. Set false for the page's metadata (revision_count, updated_at, tags, editor, content_format, content_total_chars and similar) without the body; offset and limit are then ignored.")
       }
     },
     async (args) => {
       const page = await client.getPage(args.id, {
         format: args.format,
         offset: args.offset,
-        limit: args.limit
+        limit: args.limit,
+        includeContent: args.include_content
       });
       return {
         content: [{ type: "text", text: JSON.stringify(page) }]
@@ -864,7 +869,7 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
     writeTool(
       "create_page",
       {
-        description: "Create a new page in BookStack. Pass include_content: false for a short receipt (id, revision_count, url and similar) when you do not need the saved content returned.",
+        description: "Create a new page in BookStack. Returns the saved page's stored source: markdown for Markdown pages, raw (the stored editor HTML, safe to edit and send back as update_page.html) for HTML pages; see content_format. Pass include_content: false for a short receipt (id, revision_count, url and similar) when you do not need the saved content returned.",
         inputSchema: {
           name: z.string().describe("Page name"),
           book_id: z.coerce.number().min(1).describe("Book ID where the page will be created"),
@@ -898,7 +903,7 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
     writeTool(
       "update_page",
       {
-        description: "Update an existing page. Pass book_id (and optionally chapter_id) to move the page to a different location, or priority to reorder it. To change one passage of a page, replace_in_page avoids resending the whole source. Pass include_content: false for a short receipt when you do not need the saved content returned.",
+        description: "Update an existing page. Pass book_id (and optionally chapter_id) to move the page to a different location, or priority to reorder it. To change one passage of a page, replace_in_page avoids resending the whole source. Returns the saved page's stored source: markdown for Markdown pages, raw (the stored editor HTML, safe to edit and send back as update_page.html) for HTML pages; see content_format. Pass include_content: false for a short receipt when you do not need the saved content returned.",
         inputSchema: {
           id: z.coerce.number().min(1),
           name: z.string().optional().describe("Optional: New page name"),

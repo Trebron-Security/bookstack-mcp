@@ -29,7 +29,7 @@ These 24 tools are registered in read-only mode. BookStack permissions can still
 | `search_content` | Full-text search: `query`, optional `type`, `count`, `offset` |
 | `search_pages` | Page search: `query`, optional `book_id`, `count`, `offset` |
 | `get_books` / `get_book` | List books with pagination/filter/sort; read one by `id` |
-| `get_pages` / `get_page` | List by book/chapter; read one in a selected format with content pagination |
+| `get_pages` / `get_page` | List by book/chapter; read one in a selected format with content pagination, or its metadata only with `include_content: false` |
 | `get_chapters` / `get_chapter` | List chapters, optionally by `book_id`; read one by `id` |
 | `get_shelves` / `get_shelf` | List shelves; read a shelf and its books |
 | `get_attachments` / `get_attachment` | List files/links; get metadata and a `download_url` |
@@ -100,7 +100,29 @@ Call `get_page`:
 
 The response has `content`, `content_format`, `content_total_chars`, `content_offset`, `content_returned_chars`, `content_truncated`, and `content_next_offset`. If `content_next_offset` is not `null`, use it for the next call with the same format. Repeat until `null`. Offsets use JavaScript string positions, not byte counts or model tokens; use the returned offset rather than estimating it.
 
+Every chunk must have the same `content_format` and `content_total_chars` as the first. If either differs, the page was edited between calls or came back in another format (see the HTML substitute below), and the offsets no longer line up: discard the chunks and restart at offset 0.
+
 The default content limit is 50,000 characters, maximum 200,000. Supported formats are `markdown` (default), `html`, `text`, and `raw`. WYSIWYG pages use a Markdown export fallback when needed, requiring **Export Content** permission. `text` comes from BookStack's plain-text export, which starts with the page name; it needs the same permission, and without it the server strips tags from the rendered HTML instead.
+
+A page with content is never returned as empty. If `markdown` or `text` comes back empty but the page has HTML, the response carries the rendered HTML instead, with `content_format: "html"` and a `content_note` that says why, for example:
+
+```json
+{"id": 42, "editor": "wysiwyg", "content_format": "html", "content_note": "This page has no Markdown source (its content is stored as HTML) and BookStack refused its Markdown export, which needs the Export Content permission on the API account, so its rendered HTML is returned instead.", "content_total_chars": 1834, "content": "<h2 id=\"bkmrk-steps\">Steps</h2>..."}
+```
+
+This happens to WYSIWYG pages when the API account lacks **Export Content**, when the export fails, or when it returns nothing. Granting the account **Export Content** restores Markdown reads of those pages. Always check `content_format` before treating `content` as Markdown. `content_note` appears only when a substitution was made. The `html` and `raw` formats are never substituted, and a page with no content still returns empty content in the format you asked for.
+
+Each call decides the format again. If the export works on one call and fails on the next, for example on a timeout or a server error, a paged Markdown read switches to HTML part way, or the reverse. Apply the paging rule above: when a chunk's `content_format` or `content_total_chars` differs from the first chunk's, restart at offset 0. A substituted chunk after the first also says so in its `content_note`.
+
+### Check a page without reading it
+
+Pass `include_content: false` to `get_page` for the page's metadata without its body:
+
+```json
+{"id": 42, "include_content": false}
+```
+
+The response has the page fields (`name`, `editor`, `revision_count`, `updated_at`, `tags`, `word_count`, `url` and similar) with `content_format` and `content_total_chars`, plus `content_note` when the HTML substitute above applies. It has no `content` or paging fields; `offset` and `limit` are ignored. `content_total_chars` is the size a full read of the same `format` would return, so a Markdown read of a WYSIWYG page still calls the Markdown export to measure it.
 
 ## Edit without losing source or tags
 
@@ -119,7 +141,7 @@ For example, update a Markdown page after reading its complete source:
 {"id": 42, "markdown": "# Onboarding\n\nThe complete revised page content goes here.", "changelog": "Clarify the first-day checklist"}
 ```
 
-`create_page` and `update_page` return the saved page by default, with the same paging fields as `get_page`. Pass `include_content: false` to receive a short receipt instead: `id`, `name`, `slug`, `book_id`, `chapter_id`, `priority`, `draft`, `editor`, `revision_count`, `updated_at`, `tags`, `word_count` and `url`. This avoids echoing content you just sent. Omitting the option or passing `true` preserves the existing response, for example to confirm how BookStack stored the source.
+`create_page` and `update_page` return the saved page by default, with the same paging fields as `get_page`, in its stored source: `markdown` for Markdown pages and `raw`, the stored editor HTML, for HTML (WYSIWYG) pages. `content_format` says which. This is the same source `get_page` returns for those formats and the base for the next save: send it back as `update_page.markdown` or `update_page.html`. It is never the rendered `html` reader view. A Markdown page saved as HTML by an account without the change-editor permission keeps `editor: "markdown"` but has no Markdown left, so its stored HTML is returned as `raw` with a `content_note`. If BookStack's response has no `raw_html`, the rendered `html` is returned with a `content_note` saying not to save it back. Echoes never call the Markdown export. Pass `include_content: false` to receive a short receipt instead: `id`, `name`, `slug`, `book_id`, `chapter_id`, `priority`, `draft`, `editor`, `revision_count`, `updated_at`, `tags`, `word_count` and `url`. This avoids echoing content you just sent. Omit the option or pass `true` when you need the saved source, for example to see how BookStack stored it, including the `id` attributes it adds to HTML blocks, before the next edit.
 
 `changelog` is optional, 1–180 characters, on both `create_page` and `update_page`. BookStack v26.09+ saves it in page history; older versions ignore it.
 
@@ -224,7 +246,7 @@ For clients that can't send file bytes in a tool call, such as Claude with its c
 | Resource template | Content |
 |---|---|
 | `bookstack://book/{id}` | Book metadata as JSON |
-| `bookstack://page/{id}` | Markdown and page metadata |
+| `bookstack://page/{id}` | Markdown and page metadata; rendered HTML (`text/html`) when a WYSIWYG page's Markdown export is unavailable |
 
 Both templates provide ID completion through search. They use the same BookStack access as tools.
 

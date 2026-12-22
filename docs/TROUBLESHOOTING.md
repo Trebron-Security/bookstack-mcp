@@ -32,10 +32,11 @@ Start with the first step that fails. Keep tokens and secrets out of screenshots
 | API 401 | Confirm the base URL, separate Token ID/Secret, expiry/revocation, and intended account |
 | API 403 | Check **Access System API**, entity visibility, and the operation's permission. A visible MCP tool can still be denied by BookStack |
 | Missing books/pages | Check the effective token account's visibility. Entra readers/writers normally use shared accounts, not personal BookStack identities |
-| WYSIWYG page empty / Markdown fallback fails | Grant **Export Content**. Compare `get_page` with `format: "raw"` to distinguish source access from export access |
+| WYSIWYG page returned as HTML (`content_format: "html"` with a `content_note`) instead of Markdown | The Markdown export was refused or empty. Grant the API account **Export Content** to restore Markdown reads. The HTML is the full page; compare `get_page` with `format: "raw"` to distinguish source access from export access |
 | User lookup / recycle-bin access denied | These need administrative permissions; ordinary reading does not. Avoid elevating the general reading account just to make every tool succeed |
 | Numeric author filter rejected | Use a user slug or `me` in `{created_by:…}`, `{updated_by:…}`, `{owned_by:…}`. Resolve via `find_users` if permitted |
 | Content cut off | Follow `content_next_offset` using the same format until `null`. Search/list previews are not complete source |
+| Paged chunks don't join up | A chunk's `content_format` or `content_total_chars` differs from the first chunk's: the page was edited, or a WYSIWYG page's Markdown export failed on one call and not another. Restart at offset 0 |
 | Attributes/includes lost after editing | Use `format: "raw"` for WYSIWYG source, not rendered `html`. Recover original source from page history if necessary |
 | Markdown source disappeared | Saving `html` clears Markdown. Restore from history and edit Markdown pages via `markdown` |
 | Links disappeared from a book, chapter, or shelf description | `description` is plain text and replaces the stored HTML. Send `description_html` instead |

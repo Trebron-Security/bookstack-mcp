@@ -5,7 +5,7 @@ import { countWords, stripHtml } from './util/word-count.js';
 import { BookStackRateLimitError, rateLimitedAdapter } from './util/rate-limit.js';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { MAX_IMAGE_BYTES, readImageSource } from './image-source.js';
-import { PublicError, logSafeError, safeError } from './util/safe-errors.js';
+import { PublicError, logSafeError, safeError, safeErrorDetails } from './util/safe-errors.js';
 
 // BookStack resolves {created_by:X}/{updated_by:X}/{owned_by:X} by user SLUG, with 'me'
 // as a shortcut for the token's own user, and silently SKIPS the filter when X matches no
@@ -53,15 +53,19 @@ async function withPageEditLock<T>(key: string, fn: () => Promise<T>): Promise<T
   }
 }
 
-/** The stored source an edit must be applied to, and the update field it saves through. */
-function readEditableSource(page: any): { field: 'markdown' | 'html'; content: string } {
+/** Whether a page's stored source is Markdown rather than HTML. */
+function hasMarkdownSource(page: any): boolean {
   // Stored Markdown is the source whenever it is present: BookStack clears it on any
   // HTML save, so non-empty markdown means the last save was Markdown. The editor
   // column alone is not enough. A page created through the API with markdown by an
   // account without the "change editor" permission keeps editor "wysiwyg" while
   // its source is Markdown, and saving html there would discard that source.
-  const isMarkdown = page?.editor === 'markdown' || (typeof page?.markdown === 'string' && page.markdown !== '');
-  if (isMarkdown) {
+  return page?.editor === 'markdown' || (typeof page?.markdown === 'string' && page.markdown !== '');
+}
+
+/** The stored source an edit must be applied to, and the update field it saves through. */
+function readEditableSource(page: any): { field: 'markdown' | 'html'; content: string } {
+  if (hasMarkdownSource(page)) {
     return { field: 'markdown', content: typeof page.markdown === 'string' ? page.markdown : '' };
   }
   if (typeof page?.raw_html !== 'string') {
@@ -73,6 +77,36 @@ function readEditableSource(page: any): { field: 'markdown' | 'html'; content: s
 }
 
 const DEFAULT_CONTENT_LIMIT = 50000;
+
+/** Why get_page could not use BookStack's Markdown export, for the note on the HTML it returns instead. */
+type MarkdownExportProblem = 'refused' | 'failed' | 'empty';
+
+/**
+ * The note returned with a page whose requested Markdown or plain text came back empty
+ * while the page has HTML, so its HTML is returned instead.
+ */
+function contentFallbackNote(format: 'markdown' | 'text', exportProblem?: MarkdownExportProblem): string {
+  if (format === 'text') {
+    return 'This page has no plain text (it may hold only images or embeds), so its rendered HTML is returned instead.';
+  }
+  const exportPart =
+    exportProblem === 'refused' ? " and BookStack refused its Markdown export, which needs the Export Content permission on the API account"
+      : exportProblem === 'failed' ? " and BookStack's Markdown export failed"
+      : exportProblem === 'empty' ? " and BookStack's Markdown export returned nothing"
+      : '';
+  return `This page has no Markdown source (its content is stored as HTML)${exportPart}, so its rendered HTML is returned instead.`;
+}
+
+/**
+ * Added to that note on a chunk after the first. Every get_page call decides the format
+ * again, so a Markdown export that works on one call and fails on the next switches a paged
+ * read from Markdown to HTML part way, and offsets into one format mean nothing in the other.
+ */
+const PAGED_FALLBACK_NOTE = ' If earlier chunks of this read had another content_format or content_total_chars, restart at offset 0.';
+
+function hasNonBlankText(value: unknown): value is string {
+  return typeof value === 'string' && value.trim() !== '';
+}
 
 /** Character-range slicing so very large page content can be paginated. */
 function sliceContent(content: string, options?: { offset?: number; limit?: number }) {
@@ -512,6 +546,12 @@ export class BookStackClient {
     format?: PageContentFormat;
     offset?: number;
     limit?: number;
+    /** false returns the metadata and content_total_chars without the body. */
+    includeContent?: boolean;
+    /** Set by getPage when it tried BookStack's Markdown export and could not use it. */
+    markdownExportProblem?: MarkdownExportProblem;
+    /** Returned as content_note unless the HTML substitute below replaces the content. */
+    contentNote?: string;
   }): Promise<any> {
     const url = await this.generatePageUrl(page);
 
@@ -519,12 +559,24 @@ export class BookStackClient {
     // 'raw' is the stored editor HTML; unlike 'html' it has not been through BookStack's
     // render step, so it is the safe base for HTML written back with update_page.
     // Markdown-authored pages should be edited through 'markdown' instead.
-    const format = options?.format ?? 'markdown';
-    const fullContent: string =
+    let format: PageContentFormat = options?.format ?? 'markdown';
+    let fullContent: string =
       (format === 'html' ? page.html
         : format === 'raw' ? page.raw_html
         : format === 'text' ? page.text
         : page.markdown) || '';
+
+    // Markdown and plain text are derived from the page's HTML, and can be missing when the
+    // page has content: an HTML page has no Markdown source and the export fallback needs a
+    // permission many API accounts lack. Returning nothing there reads as an empty page, so
+    // return the rendered HTML instead, labelled as such, with a note saying why.
+    let contentNote = options?.contentNote;
+    if ((format === 'markdown' || format === 'text') && fullContent.trim() === '' && hasNonBlankText(page.html)) {
+      contentNote = contentFallbackNote(format, options?.markdownExportProblem);
+      if (options?.includeContent !== false && (options?.offset ?? 0) > 0) contentNote += PAGED_FALLBACK_NOTE;
+      format = 'html';
+      fullContent = page.html;
+    }
 
     // Strip duplicate large fields from the base page object. raw_html is the
     // unprocessed editor source BookStack returns alongside html/markdown/text;
@@ -537,8 +589,40 @@ export class BookStackClient {
       url,
       word_count: countWords(page),
       content_format: format,
-      ...sliceContent(fullContent, options)
+      ...(contentNote ? { content_note: contentNote } : {}),
+      ...(options?.includeContent === false
+        ? { content_total_chars: fullContent.length }
+        : sliceContent(fullContent, options))
     };
+  }
+
+  /**
+   * What create_page and update_page return by default: the saved page's stored source, the
+   * same source update_page takes back. Always echoing Markdown returned an empty body for
+   * every HTML (WYSIWYG) page, because BookStack keeps no Markdown for them, so callers could
+   * not tell the save worked without reading the page again. HTML pages echo raw_html, the
+   * stored editor HTML that BookStack's create and update responses carry, not the rendered
+   * html: rendering expands {{@id#section}} includes and filters content, so a rendered echo
+   * edited and saved back would turn includes into static copies and drop filtered content.
+   */
+  private async pageWriteEcho(page: any): Promise<any> {
+    const hasStoredMarkdown = typeof page?.markdown === 'string' && page.markdown !== '';
+    const isEmptyMarkdownPage = page?.editor === 'markdown' && !hasNonBlankText(page?.raw_html) && !hasNonBlankText(page?.html);
+    if (hasStoredMarkdown || isEmptyMarkdownPage) {
+      return await this.enhancePageResponse(page, { format: 'markdown' });
+    }
+    if (typeof page?.raw_html === 'string') {
+      // A Markdown page saved as HTML by an account that cannot change editors keeps
+      // editor "markdown" with no Markdown left; say why its echo is HTML.
+      const contentNote = page?.editor === 'markdown'
+        ? 'This page has no Markdown source (it was last saved as HTML), so its stored editor HTML is returned instead.'
+        : undefined;
+      return await this.enhancePageResponse(page, { format: 'raw', contentNote });
+    }
+    return await this.enhancePageResponse(page, {
+      format: 'html',
+      contentNote: 'BookStack did not return this page\'s stored editor HTML (raw_html), so its rendered HTML is returned instead. Rendered HTML is the reader view, not the stored source: do not use it as the base for the next update_page.'
+    });
   }
 
   /**
@@ -751,6 +835,8 @@ export class BookStackClient {
     format?: PageContentFormat;
     offset?: number;
     limit?: number;
+    /** false returns the page's metadata and content_total_chars without the body. */
+    includeContent?: boolean;
   }): Promise<any> {
     const response = await this.client.get(`/pages/${id}`);
     const pageData = response.data;
@@ -759,14 +845,23 @@ export class BookStackClient {
     // author the page. If markdown was requested but the page was authored in
     // the WYSIWYG editor, page.markdown comes back empty. Fall back to the
     // server-side HTML→markdown export so the caller still gets usable content.
+    // The export needs the "Export Content" permission; without it, or if it comes
+    // back empty, enhancePageResponse returns the page's HTML instead.
     const requestedFormat = options?.format ?? 'markdown';
+    let markdownExportProblem: MarkdownExportProblem | undefined;
     if (requestedFormat === 'markdown' && !pageData.markdown) {
       try {
-        const exportResponse = await this.client.get(`/pages/${id}/export/markdown`);
-        if (exportResponse.data) {
+        // As text: the default JSON parsing would turn an export that happens to be valid
+        // JSON into an object.
+        const exportResponse = await this.client.get(`/pages/${id}/export/markdown`, { responseType: 'text' });
+        if (hasNonBlankText(exportResponse.data)) {
           pageData.markdown = exportResponse.data;
+        } else {
+          markdownExportProblem = 'empty';
         }
       } catch (error) {
+        const { status } = safeErrorDetails(error);
+        markdownExportProblem = status === 401 || status === 403 ? 'refused' : 'failed';
         logSafeError(`Markdown export fallback failed for page ${id}`, error);
       }
     }
@@ -791,7 +886,7 @@ export class BookStackClient {
       }
     }
 
-    return await this.enhancePageResponse(pageData, options);
+    return await this.enhancePageResponse(pageData, { ...options, markdownExportProblem });
   }
 
   async getChapters(bookId?: number, offset = 0, count = 50): Promise<any> {
@@ -917,7 +1012,7 @@ export class BookStackClient {
     }
     const response = await this.client.post('/pages', data);
     return options?.includeContent !== false
-      ? await this.enhancePageResponse(response.data)
+      ? await this.pageWriteEcho(response.data)
       : await this.pageWriteReceipt(response.data);
   }
 
@@ -960,7 +1055,7 @@ export class BookStackClient {
     }
     const response = await withPageEditLock(`${this.baseUrl}#${id}`, () => this.client.put(`/pages/${id}`, data));
     return options?.includeContent !== false
-      ? await this.enhancePageResponse(response.data)
+      ? await this.pageWriteEcho(response.data)
       : await this.pageWriteReceipt(response.data);
   }
 

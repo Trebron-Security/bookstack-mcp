@@ -24,7 +24,7 @@ Non-draft, same-repository PRs also publish amd64 preview images named `:branch-
 Before deploying:
 
 1. Install Docker with Compose and provide network access to BookStack.
-2. Choose the [BookStack account model](CONFIGURATION.md#credentials-and-permissions). Each account needs **Access System API** and permission to view the intended content. Grant **Export Content** for Markdown fallback on WYSIWYG pages.
+2. Choose the [BookStack account model](CONFIGURATION.md#credentials-and-permissions). Each account needs **Access System API** and permission to view the intended content. Grant **Export Content** for Markdown fallback on WYSIWYG pages; without it, those pages are read as HTML.
 3. For shared access, create a dedicated read-only token and a separate, limited writer account if using OAuth writes. For team or personal mapping, provision the mapped accounts instead. Keep the shared token variables unset in mapped deployments.
 4. Store credentials in a protected `.env` alongside Compose, or your platform's secret mechanism. Never commit the populated file. Compose reads `.env` for interpolation; the Node application does not automatically load it.
 
