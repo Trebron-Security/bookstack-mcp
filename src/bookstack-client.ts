@@ -27,6 +27,182 @@ function validateUserIdFilters(query: string): void {
   }
 }
 
+// BookStack's /api/search validates `count` as an integer from 1 to 100 and pages with a
+// 1-based `page` parameter; a larger count is rejected with HTTP 422 and an `offset`
+// parameter is ignored. Windows that do not fit one BookStack page are read as several.
+//
+// Before v25.11, BookStack runs a search once per content type, pages each type's results
+// separately and merges the pages, so one page can hold up to `count` results of each type
+// and its pages do not split one ranked list. The results carry no score to re-rank them by,
+// so on those versions a search across types is windowed per type (see searchWindow).
+const SEARCH_PAGE_MAX = 100;
+const SEARCH_DEFAULT_COUNT = 20;
+const SEARCH_MAX_COUNT = 500;
+// BookStack search cannot scope to a book, so a book filter is applied here to at most
+// this many top-ranked wiki-wide results; lower-ranked matches in the book are not seen.
+const BOOK_FILTER_SCAN_LIMIT = 500;
+// A search query travels in the URL of a GET request, which web servers commonly refuse
+// beyond about 8 KB, so a longer query cannot work. Refusing it up front also bounds the
+// time spent reading the query here, before BookStack is called.
+export const SEARCH_QUERY_MAX_LENGTH = 2000;
+
+function checkSearchQueryLength(query: string): void {
+  if (query.length > SEARCH_QUERY_MAX_LENGTH) {
+    throw new PublicError(
+      `The search query is ${query.length} characters long; the limit is ${SEARCH_QUERY_MAX_LENGTH}. ` +
+      `Use fewer, more specific terms.`
+    );
+  }
+}
+
+// What follows the `{` of a {book_id:...} term. Sticky, so it is tried at one position
+// only, and it cannot match `}`, so it never reads past the end of the term.
+const BOOK_ID_TERM_HEAD = /\s*(!\s*)?book_id\s*:/iy;
+
+const LINE_BREAKS = new Set(['\n', '\r', '\u2028', '\u2029']);
+
+/**
+ * Reads the phrase opened by the quote at `open`. `close` is the quote that closes it, or
+ * -1. A backslash escapes the next character, except a line break: a backslash at the end
+ * or before a line break leaves the phrase unclosed, and `stop` is where reading ended.
+ * Any quote between `open` and `stop` was escaped, so no phrase can open there either.
+ */
+function readPhrase(query: string, open: number): { close: number; stop: number } {
+  for (let i = open + 1; i < query.length; i++) {
+    if (query[i] === '"') return { close: i, stop: i };
+    if (query[i] !== '\\') continue;
+    if (i + 1 === query.length || LINE_BREAKS.has(query[i + 1])) return { close: -1, stop: i };
+    i++;
+  }
+  return { close: -1, stop: query.length };
+}
+
+/**
+ * BookStack's search silently ignores a {book_id:N} term and searches the whole wiki.
+ * Take such terms out of the query and return them as the book to filter on, so the
+ * caller's intent is applied rather than dropped. A book_id parameter and the query
+ * must agree on the book.
+ *
+ * Quoted phrases and [tags] are kept as written: BookStack reads them before filters, so
+ * a {...} inside one is part of the phrase or tag, not a filter. The query is read once,
+ * left to right, so the time taken grows only in step with its length.
+ */
+export function resolveBookScope(query: string, bookId?: number): { query: string; bookId?: number } {
+  const ids = new Set<number>();
+  if (bookId !== undefined) ids.add(bookId);
+  // The query without its book terms: loose text, whose spacing is tidied once a term is
+  // removed, alternating with phrases and tags, which are kept exactly.
+  const pieces: { text: string; exact: boolean }[] = [];
+  let copied = 0;
+  const copyTo = (end: number) => {
+    if (end > copied) pieces.push({ text: query.slice(copied, end), exact: false });
+  };
+  let removed = false;
+  // Each opening character is looked for again only where it could still be closed, so
+  // the query is read in one pass: once `[` or `{` has nothing to close it, no later one
+  // has either, and a quote before phraseFrom cannot open a phrase (see readPhrase).
+  let phraseFrom = 0;
+  let tags = true;
+  let filters = true;
+  let nextBrace = -1;
+
+  for (let i = 0; i < query.length; i++) {
+    const char = query[i];
+    let end = -1;
+    if (char === '"' && i >= phraseFrom) {
+      const phrase = readPhrase(query, i);
+      end = phrase.close;
+      if (end < 0) phraseFrom = phrase.stop + 1;
+    } else if (char === '[' && tags) {
+      end = query.indexOf(']', i + 1);
+      tags = end >= 0;
+    }
+    if (end >= 0) {
+      copyTo(i);
+      pieces.push({ text: query.slice(i, end + 1), exact: true });
+      copied = end + 1;
+      i = end;
+      continue;
+    }
+    if (char !== '{' || !filters) continue;
+    if (nextBrace <= i) nextBrace = query.indexOf('}', i + 1);
+    if (nextBrace < 0) {
+      filters = false;
+      continue;
+    }
+    BOOK_ID_TERM_HEAD.lastIndex = i + 1;
+    const head = BOOK_ID_TERM_HEAD.exec(query);
+    if (!head) continue;
+    const dash = query[i - 1] === '-';
+    const term = query.slice(dash ? i - 1 : i, nextBrace + 1).slice(0, 40);
+    if (dash || head[1]) {
+      throw new PublicError(
+        `Search term ${term} would exclude a book, which BookStack search cannot do. ` +
+        `Remove it, or search one book with book_id.`
+      );
+    }
+    const id = query.slice(BOOK_ID_TERM_HEAD.lastIndex, nextBrace).trim();
+    if (!/^\d+$/.test(id) || Number(id) < 1) {
+      throw new PublicError(`Search term ${term} needs one numeric book ID, for example {book_id:12}.`);
+    }
+    ids.add(Number(id));
+    copyTo(i);
+    pieces.push({ text: ' ', exact: false });
+    copied = nextBrace + 1;
+    removed = true;
+    i = nextBrace;
+  }
+
+  if (ids.size > 1) {
+    throw new PublicError(
+      `The search names different books (${[...ids].join(', ')}) through book_id and {book_id:...} terms. ` +
+      `A search can be limited to one book.`
+    );
+  }
+  const [scoped] = ids;
+  if (!removed) return { query, bookId: scoped };
+  copyTo(query.length);
+  // Close the gap a removed term left, without touching spacing inside a phrase or tag.
+  let stripped = '';
+  let loose = '';
+  for (const piece of pieces) {
+    if (!piece.exact) {
+      loose += piece.text;
+      continue;
+    }
+    stripped += loose.replace(/\s{2,}/g, ' ') + piece.text;
+    loose = '';
+  }
+  stripped += loose.replace(/\s{2,}/g, ' ');
+  return { query: stripped.trim(), bookId: scoped };
+}
+
+function searchCount(count?: number): number {
+  if (!count || !Number.isFinite(count)) return SEARCH_DEFAULT_COUNT;
+  return Math.min(SEARCH_MAX_COUNT, Math.max(1, Math.floor(count)));
+}
+
+function searchOffset(offset?: number): number {
+  return offset && Number.isFinite(offset) ? Math.max(0, Math.floor(offset)) : 0;
+}
+
+/**
+ * The results not already in `seen`, which is updated. Consecutive search page requests
+ * can overlap when rankings shift between them.
+ */
+function unseenSearchResults(results: SearchResult[], seen = new Set<string>()): SearchResult[] {
+  return results.filter((result) => {
+    const key = `${result.type}:${result.id}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+function isLastSearchPage(results: SearchResult[], page: number, pageSize: number, total?: number): boolean {
+  return results.length < pageSize || (total !== undefined && page * pageSize >= total);
+}
+
 // Writes to one page through this process run one at a time: replace_in_page,
 // update_page, update_tags, restore_revision and delete_page share this lock, so a
 // replacement cannot read a page, let another write from this server land, and
@@ -864,25 +1040,22 @@ export class BookStackClient {
 
   async searchContent(query: string, options?: {
     type?: 'book' | 'page' | 'chapter' | 'bookshelf';
+    bookId?: number;
     count?: number;
     offset?: number;
   }): Promise<any> {
-    validateUserIdFilters(query);
-    let searchQuery = query;
-
-    // Use advanced search syntax for type filtering
-    if (options?.type) {
-      searchQuery = `{type:${options.type}} ${query}`.trim();
+    checkSearchQueryLength(query);
+    const scope = resolveBookScope(query, options?.bookId);
+    let type: string | undefined = options?.type;
+    if (scope.bookId !== undefined) {
+      if (type === 'book' || type === 'bookshelf') {
+        throw new PublicError(`type "${type}" cannot be combined with book_id: only pages and chapters belong to a book.`);
+      }
+      // Only pages and chapters carry a book_id, so keep books and shelves from
+      // taking up the scan, unless the query already chooses its own types.
+      if (!type && !/\{\s*type\s*:/i.test(scope.query)) type = 'page|chapter';
     }
-
-    const params: any = { query: searchQuery };
-    if (options?.count) params.count = Math.min(options.count, 500); // BookStack max
-    if (options?.offset) params.offset = options.offset;
-
-    const response = await this.client.get('/search', { params });
-    const results = response.data.data || response.data;
-
-    return await this.enhanceSearchResults(results, query);
+    return this.runSearch(scope.query, type, scope.bookId, options);
   }
 
   async searchPages(query: string, options?: {
@@ -890,30 +1063,152 @@ export class BookStackClient {
     count?: number;
     offset?: number;
   }): Promise<any> {
+    checkSearchQueryLength(query);
+    const scope = resolveBookScope(query, options?.bookId);
+    return this.runSearch(scope.query, 'page', scope.bookId, options);
+  }
+
+  /** The search behind search_content and search_pages. */
+  private async runSearch(query: string, type: string | undefined, bookId: number | undefined, options?: {
+    count?: number;
+    offset?: number;
+  }): Promise<any> {
     validateUserIdFilters(query);
-    const searchQuery = `{type:page} ${query}`.trim();
-    const bookId = options?.bookId;
-    const wanted = options?.count ? Math.min(options.count, 500) : undefined;
-
-    // BookStack search has NO book-scoping filter token — `{book_id:X}` is
-    // silently ignored (it returned the whole wiki), so scoping was a no-op that
-    // leaked other books' pages. Instead over-fetch and filter client-side on
-    // book_id. Best-effort: matches ranked beyond the 500-result ceiling can be
-    // missed, but every returned result genuinely belongs to the requested book.
-    const params: any = { query: searchQuery };
-    params.count = bookId ? 500 : wanted;
-    if (params.count === undefined) delete params.count;
-    if (options?.offset) params.offset = options.offset;
-
-    const response = await this.client.get('/search', { params });
-    let results: SearchResult[] = response.data.data || response.data;
-
-    if (bookId) {
-      results = results.filter((r) => r.book_id === bookId);
-      if (wanted) results = results.slice(0, wanted);
+    const searchQuery = (type ? `{type:${type}} ${query}` : query).trim();
+    if (!searchQuery) {
+      // BookStack answers an empty query with HTTP 422.
+      throw new PublicError('The search query is empty. Give search terms or a filter such as {type:page}.');
+    }
+    const count = searchCount(options?.count);
+    const offset = searchOffset(options?.offset);
+    if (bookId === undefined) {
+      const window = await this.searchWindow(searchQuery, offset, count);
+      const out = await this.enhanceSearchResults(window, query);
+      if (window.length <= count) return out;
+      // Only a BookStack that pages each content type separately returns more than count.
+      // Advancing offset by the number returned would then skip results, so say how to go on.
+      const { results, ...summary } = out;
+      return {
+        ...summary,
+        note: `This BookStack version pages search results by content type, so up to ${count} ` +
+          `results of each type are returned. To continue, use offset ${offset + count}.`,
+        results,
+      };
     }
 
-    return await this.enhanceSearchResults(results, query);
+    const scan = await this.searchWithinBook(searchQuery, bookId, offset, count);
+    const { results, ...summary } = await this.enhanceSearchResults(scan.results, query);
+    const bookFilter: Record<string, unknown> = { book_id: bookId, scanned: scan.scanned };
+    if (scan.truncated) {
+      bookFilter.truncated = true;
+      bookFilter.note = `BookStack search cannot filter by book, so only ${scan.scanned} of its ` +
+        `highest-ranked matches across the wiki were checked here; matches in this book that rank ` +
+        `lower may be missing. Add more specific search terms to find them.`;
+    }
+    // Ahead of the results, so it is read before them.
+    return { ...summary, book_filter: bookFilter, results };
+  }
+
+  /** One BookStack search page. `count` must be 1-100. */
+  private async fetchSearchPage(query: string, page: number, count: number): Promise<{ results: SearchResult[]; total?: number }> {
+    const params: Record<string, string | number> = { query, count };
+    if (page > 1) params.page = page;
+    const response = await this.client.get('/search', { params });
+    const body = response.data;
+    const results: SearchResult[] = Array.isArray(body) ? body : Array.isArray(body?.data) ? body.data : [];
+    return { results, total: typeof body?.total === 'number' ? body.total : undefined };
+  }
+
+  /**
+   * Ranked results [offset, offset + count) of a search. On a BookStack that pages each
+   * content type separately (before v25.11), that window is taken from each type's ranked
+   * results, so up to `count` results of each type are returned.
+   */
+  private async searchWindow(query: string, offset: number, count: number): Promise<SearchResult[]> {
+    // The common case, a window that is exactly one BookStack page, is one request. The page
+    // is returned whole: if it holds more than `count`, BookStack paged per type, and every
+    // result in it is in that type's window. Cutting it would lose them for good, because
+    // the next offset asks for the next page of each type.
+    if (count <= SEARCH_PAGE_MAX && offset % count === 0) {
+      return (await this.fetchSearchPage(query, offset / count + 1, count)).results;
+    }
+    const firstPage = Math.floor(offset / SEARCH_PAGE_MAX) + 1;
+    const lastPage = Math.floor((offset + count - 1) / SEARCH_PAGE_MAX) + 1;
+    const collected: SearchResult[] = [];
+    let perType = false;
+    for (let page = firstPage; page <= lastPage; page++) {
+      const { results, total } = await this.fetchSearchPage(query, page, SEARCH_PAGE_MAX);
+      perType ||= results.length > SEARCH_PAGE_MAX;
+      collected.push(...results);
+      if (isLastSearchPage(results, page, SEARCH_PAGE_MAX, total)) break;
+    }
+    const unique = unseenSearchResults(collected);
+    const start = offset - (firstPage - 1) * SEARCH_PAGE_MAX;
+    // No page held more than 100. Read from BookStack's first page, that means its pages
+    // split one ranked list, whichever way it pages. A later page with several types in it
+    // does not show which way, so ask.
+    if (!perType && firstPage > 1 && new Set(unique.map((result) => result.type)).size > 1) {
+      perType = await this.searchPagesPerType(query);
+    }
+    if (!perType) return unique.slice(start, start + count);
+    const rankInType = new Map<string, number>();
+    return unique.filter((result) => {
+      const rank = rankInType.get(result.type) ?? 0;
+      rankInType.set(result.type, rank + 1);
+      return rank >= start && rank < start + count;
+    });
+  }
+
+  /**
+   * Whether BookStack pages search results per content type, as before v25.11. Asked only
+   * for a query that matches more than one type: a page of one result then holds one of
+   * each type, where a BookStack that ranks all types together returns one.
+   */
+  private async searchPagesPerType(query: string): Promise<boolean> {
+    return (await this.fetchSearchPage(query, 1, 1)).results.length > 1;
+  }
+
+  /**
+   * BookStack search has no book filter (it ignores {book_id:N} and searches the whole
+   * wiki), so read the ranked wiki-wide results a page at a time and keep those in the
+   * book, until the requested window is filled, the results run out, or
+   * BOOK_FILTER_SCAN_LIMIT results have been checked. Every result returned belongs to
+   * the book; matches ranked below the scan limit are missed, which `truncated` reports.
+   * The scan reads pages in the same order on every call, so `offset` within the book is
+   * stable whether BookStack ranks all types together or pages each type separately.
+   */
+  private async searchWithinBook(query: string, bookId: number, offset: number, count: number): Promise<{
+    results: SearchResult[];
+    scanned: number;
+    truncated: boolean;
+  }> {
+    const wanted = offset + count;
+    const seen = new Set<string>();
+    const matches: SearchResult[] = [];
+    let scanned = 0;
+    let exhausted = false;
+    // The page cap also ends the scan if BookStack keeps answering with results already seen.
+    const maxPages = Math.ceil(BOOK_FILTER_SCAN_LIMIT / SEARCH_PAGE_MAX);
+    for (let page = 1; page <= maxPages && scanned < BOOK_FILTER_SCAN_LIMIT && matches.length < wanted; page++) {
+      const { results, total } = await this.fetchSearchPage(query, page, SEARCH_PAGE_MAX);
+      const fresh = unseenSearchResults(results, seen);
+      // A page can hold 100 results of each type when BookStack pages per type, so the limit
+      // is applied to results checked, not to pages read.
+      const checked = fresh.slice(0, BOOK_FILTER_SCAN_LIMIT - scanned);
+      for (const result of checked) {
+        scanned++;
+        if (Number(result.book_id) === bookId) matches.push(result);
+      }
+      if (checked.length === fresh.length && isLastSearchPage(results, page, SEARCH_PAGE_MAX, total)) {
+        exhausted = true;
+        break;
+      }
+    }
+    return {
+      results: matches.slice(offset, wanted),
+      scanned,
+      truncated: !exhausted && matches.length < wanted,
+    };
   }
 
   async getBooks(options?: {

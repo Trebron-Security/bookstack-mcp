@@ -11,7 +11,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { BookStackClient, BookStackConfig, MAX_ATTACHMENT_CONTENT_BYTES, MAX_TAG_LENGTH } from "./bookstack-client.js";
+import { BookStackClient, BookStackConfig, MAX_ATTACHMENT_CONTENT_BYTES, MAX_TAG_LENGTH, SEARCH_QUERY_MAX_LENGTH } from "./bookstack-client.js";
 import { registerPrompts } from "./prompts.js";
 import {
   loadOAuthConfig,
@@ -215,17 +215,19 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
   readTool(
     "search_content",
     {
-      description: "Search BookStack content. Supports advanced syntax like {type:page} or {book_id:5}. {created_by:X}/{updated_by:X}/{owned_by:X} take a user slug or 'me' — use find_users to resolve names to slugs.",
+      description: "Search BookStack content. Supports BookStack syntax like {type:page}, \"exact phrase\" and [tag]. book_id (or a {book_id:N} term) keeps pages and chapters in that book, filtered here from the top 500 wiki-wide matches (see book_filter in the response). {created_by:X}/{updated_by:X}/{owned_by:X} take a user slug or 'me' — use find_users to resolve names to slugs.",
       inputSchema: {
-        query: z.string(),
+        query: z.string().max(SEARCH_QUERY_MAX_LENGTH),
         type: z.enum(["book", "page", "chapter", "bookshelf"]).optional(),
-        count: z.coerce.number().max(500).optional(),
-        offset: z.coerce.number().optional()
+        book_id: z.coerce.number().int().min(1).optional(),
+        count: z.coerce.number().int().min(1).max(500).optional(),
+        offset: z.coerce.number().int().min(0).optional()
       }
     },
     async (args) => {
       const results = await client.searchContent(args.query, {
         type: args.type,
+        bookId: args.book_id,
         count: args.count,
         offset: args.offset
       });
@@ -236,12 +238,12 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
   readTool(
     "search_pages",
     {
-      description: "Search BookStack pages, optionally within a book. Same user-ID caveat as search_content.",
+      description: "Search BookStack pages, optionally within one book (book_id or a {book_id:N} term, filtered as in search_content). Same user-ID caveat as search_content.",
       inputSchema: {
-        query: z.string(),
-        book_id: z.coerce.number().optional(),
-        count: z.coerce.number().max(500).optional(),
-        offset: z.coerce.number().optional()
+        query: z.string().max(SEARCH_QUERY_MAX_LENGTH),
+        book_id: z.coerce.number().int().min(1).optional(),
+        count: z.coerce.number().int().min(1).max(500).optional(),
+        offset: z.coerce.number().int().min(0).optional()
       }
     },
     async (args) => {
