@@ -278,13 +278,14 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
   readTool(
     "get_book",
     {
-      description: "Get a book.",
+      description: "Get a book with its contents tree (every chapter and page). Pass include_contents: false for metadata, description and tags only.",
       inputSchema: {
-        id: z.coerce.number().min(1)
+        id: z.coerce.number().min(1),
+        include_contents: z.boolean().optional().describe("Defaults to true. Set false to leave out the contents tree, which is large for big books; get_chapters and get_pages list part of it.")
       }
     },
     async (args) => {
-      const book = await client.getBook(args.id);
+      const book = await client.getBook(args.id, { includeContents: args.include_contents });
       return {
         content: [{ type: "text", text: JSON.stringify(book) }]
       };

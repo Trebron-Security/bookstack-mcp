@@ -28,7 +28,7 @@ These 24 tools are registered in read-only mode. BookStack permissions can still
 |---|---|
 | `search_content` | Full-text search: `query`, optional `type`, `count`, `offset` |
 | `search_pages` | Page search: `query`, optional `book_id`, `count`, `offset` |
-| `get_books` / `get_book` | List books with pagination/filter/sort; read one by `id` |
+| `get_books` / `get_book` | List books with pagination/filter/sort; read one by `id`, with its contents tree unless `include_contents: false` ([details](#read-a-books-details)) |
 | `get_pages` / `get_page` | List by book/chapter; read one in a selected format with content pagination |
 | `get_chapters` / `get_chapter` | List chapters, optionally by `book_id`; read one by `id` |
 | `get_shelves` / `get_shelf` | List shelves; read a shelf and its books |
@@ -89,6 +89,16 @@ Pass this to `search_content`. For pages in a known book, use `search_pages`:
 For author filters, BookStack expects a **user slug** or `me`, not a numeric user ID: `"{created_by:jane-doe}"`, `"{updated_by:me}"`, or `"{owned_by:jane-doe}"`. Use `find_users` if your account can access user lookup; otherwise obtain the slug from an administrator. Numeric author filters are rejected to avoid misleading results. `me` refers to the effective BookStack token account, which may be shared by many connector users.
 
 List pagination and content pagination are separate. To continue a result list, advance `offset` by the number of returned entries until the list is exhausted. A search/list response is a preview, not the complete page body.
+
+### Read a book's details
+
+`get_book` returns the book with `contents`: every chapter and page in it, with their metadata. That is large for a big book. To read only the book's name, `description`, `description_html`, tags and other metadata, call `get_book` with:
+
+```json
+{"id": 12, "include_contents": false}
+```
+
+Omitting `include_contents` or passing `true` includes `contents`. BookStack still sends the whole book to the server; the option only leaves `contents` out of the tool response. To list part of a large book, use `get_chapters` or `get_pages` with its `book_id`.
 
 ### Read a large page
 
@@ -159,7 +169,7 @@ That narrows the window in which another client's save can be overwritten; it do
 
 ### Update tags only
 
-Read the existing tags, then send the complete desired list to `update_page` or `update_book`:
+Read the existing tags (for a book, `get_book` with `include_contents: false` is enough), then send the complete desired list to `update_page` or `update_book`:
 
 ```json
 {"id": 42, "tags": [{"name": "Environment", "value": "Production"}, {"name": "Reviewed", "value": ""}]}

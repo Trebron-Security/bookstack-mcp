@@ -699,9 +699,13 @@ export class BookStackClient {
     };
   }
 
-  async getBook(id: number): Promise<any> {
+  async getBook(id: number, options?: { includeContents?: boolean }): Promise<any> {
     const response = await this.client.get(`/books/${id}`);
-    return this.enhanceBookResponse(response.data);
+    const book = this.enhanceBookResponse(response.data);
+    // BookStack always returns the whole contents tree; dropping it here only
+    // shrinks the tool response, for callers that want the metadata or tags.
+    if (options?.includeContents === false) delete book.contents;
+    return book;
   }
 
   async getPages(options?: {
