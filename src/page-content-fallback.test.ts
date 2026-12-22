@@ -291,6 +291,15 @@ test('pages with content never come back empty in another format', async (t) => 
       assert.deepEqual(await call('get_page', { id: 2, include_content: true }), await call('get_page', { id: 2 }));
       const invalid = await client.callTool({ name: 'get_page', arguments: { id: 1, include_content: 'no' } });
       assert.equal(invalid.isError, true);
+
+      // get_book's spelling, include_contents, is the same option here; without it the key
+      // would be dropped silently and the whole body returned.
+      assert.equal((tools.find(tool => tool.name === 'get_page')?.inputSchema.properties as any)?.include_contents?.type, 'boolean');
+      assert.deepEqual(await call('get_page', { id: 2, include_contents: false }), await call('get_page', { id: 2, include_content: false }));
+      assert.deepEqual(await call('get_page', { id: 2, include_contents: true }), await call('get_page', { id: 2 }));
+      const conflicting = await client.callTool({ name: 'get_page', arguments: { id: 2, include_content: true, include_contents: false } });
+      assert.equal(conflicting.isError, true);
+      assert.match((conflicting.content as any[])[0].text, /different values/);
     });
 
     await t.test('write echoes return the stored source: raw for HTML pages, markdown for Markdown pages', async () => {

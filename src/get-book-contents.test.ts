@@ -93,6 +93,19 @@ test('get_book can leave out the contents tree and keeps metadata and tags', asy
     const invalid = await client.callTool({ name: 'get_book', arguments: { id: 2, include_contents: 'no' } });
     assert.equal(invalid.isError, true);
     assert.equal(reads.length, 3);
+
+    // get_page's spelling, include_content, works here too: tool input is not strict, so
+    // without it the key would be dropped silently and the whole tree returned.
+    assert.equal((tool?.inputSchema.properties as any)?.include_content?.type, 'boolean');
+    assert.deepEqual((await read({ id: 2, include_content: false })).json, meta.json);
+    assert.deepEqual((await read({ id: 2, include_content: true })).json.contents, contents);
+    assert.deepEqual((await read({ id: 2, include_content: false, include_contents: false })).json, meta.json);
+    // Both spellings with different values are refused before BookStack is called.
+    const before = reads.length;
+    const conflicting = await client.callTool({ name: 'get_book', arguments: { id: 2, include_content: false, include_contents: true } });
+    assert.equal(conflicting.isError, true);
+    assert.match((conflicting.content as any[])[0].text, /include_content and include_contents .* different values/);
+    assert.equal(reads.length, before);
   } finally {
     await close();
   }

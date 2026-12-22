@@ -125,7 +125,7 @@ BookStack before v25.11 searches each content type separately, pages each type's
 {"id": 12, "include_contents": false}
 ```
 
-Omitting `include_contents` or passing `true` includes `contents`. BookStack still sends the whole book to the server; the option only leaves `contents` out of the tool response. To list part of a large book, use `get_chapters` or `get_pages` with its `book_id`.
+Omitting `include_contents` or passing `true` includes `contents`. `include_content`, the spelling `get_page` uses, is accepted as the same option; giving both with different values is an error. BookStack still sends the whole book to the server; the option only leaves `contents` out of the tool response. To list part of a large book, use `get_chapters` or `get_pages` with its `book_id`.
 
 ### Read a large page
 
@@ -159,7 +159,7 @@ Pass `include_content: false` to `get_page` for the page's metadata without its 
 {"id": 42, "include_content": false}
 ```
 
-The response has the page fields (`name`, `editor`, `revision_count`, `updated_at`, `tags`, `word_count`, `url` and similar) with `content_format` and `content_total_chars`, plus `content_note` when the HTML substitute above applies. It has no `content` or paging fields; `offset` and `limit` are ignored. `content_total_chars` is the size a full read of the same `format` would return, so a Markdown read of a WYSIWYG page still calls the Markdown export to measure it.
+The response has the page fields (`name`, `editor`, `revision_count`, `updated_at`, `tags`, `word_count`, `url` and similar) with `content_format` and `content_total_chars`, plus `content_note` when the HTML substitute above applies. It has no `content` or paging fields; `offset` and `limit` are ignored. `include_contents`, the spelling `get_book` uses, is accepted as the same option. `content_total_chars` is the size a full read of the same `format` would return, so a Markdown read of a WYSIWYG page still calls the Markdown export to measure it.
 
 ## Edit without losing source or tags
 

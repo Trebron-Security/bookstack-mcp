@@ -66,6 +66,20 @@ const WRITE_ANNOTATIONS = {
   openWorldHint: true
 } as const;
 
+/**
+ * get_book's switch is include_contents and get_page's is include_content. Tool input is
+ * not strict, so the other tool's spelling would be dropped without an error and the
+ * large response the switch exists to avoid returned anyway. Both tools take both
+ * spellings; two values that disagree are refused rather than one picked.
+ */
+function includeSwitch(args: { include_content?: boolean; include_contents?: boolean }): boolean | undefined {
+  const { include_content: singular, include_contents: plural } = args;
+  if (singular !== undefined && plural !== undefined && singular !== plural) {
+    throw new PublicError('include_content and include_contents are the same option and were given different values; pass one.');
+  }
+  return singular ?? plural;
+}
+
 function getRequiredEnvVar(name: string): string {
   const value = process.env[name];
   if (!value) {
@@ -283,14 +297,15 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
   readTool(
     "get_book",
     {
-      description: "Get a book with its contents tree (every chapter and page). Pass include_contents: false for metadata, description and tags only.",
+      description: "Get a book with its contents tree (every chapter and page). Pass include_contents: false (include_content: false also works) for metadata, description and tags only.",
       inputSchema: {
         id: z.coerce.number().min(1),
-        include_contents: z.boolean().optional().describe("Defaults to true. Set false to leave out the contents tree, which is large for big books; get_chapters and get_pages list part of it.")
+        include_contents: z.boolean().optional().describe("Defaults to true. Set false to leave out the contents tree, which is large for big books; get_chapters and get_pages list part of it."),
+        include_content: z.boolean().optional().describe("Same as include_contents.")
       }
     },
     async (args) => {
-      const book = await client.getBook(args.id, { includeContents: args.include_contents });
+      const book = await client.getBook(args.id, { includeContents: includeSwitch(args) });
       return {
         content: [{ type: "text", text: JSON.stringify(book) }]
       };
@@ -334,7 +349,8 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
         format: z.enum(["markdown", "html", "text", "raw"]).optional().describe("Which content format to return. Defaults to markdown. 'html' is the rendered page as readers see it (includes resolved, content filtering applied); 'raw' is the stored editor HTML. 'text' is BookStack's plain-text export, starting with the page name. To edit a page, check its 'editor' field: for HTML (WYSIWYG) pages read 'raw' and send it back as update_page.html; for Markdown pages read 'markdown' and send it back as update_page.markdown, because saving html clears the stored Markdown source."),
         offset: z.coerce.number().min(0).optional().describe("Character offset into the content to start from (default 0). For the next chunk, pass content_next_offset with the same format. If a chunk's content_format or content_total_chars differs from the first chunk's, the page changed or came back in another format: restart at offset 0."),
         limit: z.coerce.number().min(1).max(200000).optional().describe("Max characters of content to return (default 50000)"),
-        include_content: z.boolean().optional().describe("Defaults to true. Set false for the page's metadata (revision_count, updated_at, tags, editor, content_format, content_total_chars and similar) without the body; offset and limit are then ignored.")
+        include_content: z.boolean().optional().describe("Defaults to true. Set false for the page's metadata (revision_count, updated_at, tags, editor, content_format, content_total_chars and similar) without the body; offset and limit are then ignored."),
+        include_contents: z.boolean().optional().describe("Same as include_content.")
       }
     },
     async (args) => {
@@ -342,7 +358,7 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
         format: args.format,
         offset: args.offset,
         limit: args.limit,
-        includeContent: args.include_content
+        includeContent: includeSwitch(args)
       });
       return {
         content: [{ type: "text", text: JSON.stringify(page) }]
