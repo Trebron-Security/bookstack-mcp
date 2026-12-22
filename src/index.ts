@@ -813,7 +813,7 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
           tags: z.array(z.object({
             name: z.string(),
             value: z.string()
-          }).strict()).optional().describe("Replace all book tags. Omit to preserve tags; [] removes all. Read get_book first and include any tags to keep. Use an empty value for a name-only tag.")
+          }).strict()).optional().describe("Replace all book tags. Omit to preserve tags; [] removes all. Read get_book first and include any tags to keep. Use an empty value for a name-only tag. To add or remove single tags, use update_tags.")
         }
       },
       async (args) => {
@@ -843,7 +843,7 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
           tags: z.array(z.object({
             name: z.string(),
             value: z.string()
-          }).strict()).optional().describe("Tags for the chapter")
+          }).strict()).optional().describe("Replace all chapter tags. Omit to preserve tags; [] removes all. To add or remove single tags, use update_tags.")
         }
       },
       async (args) => {
@@ -910,7 +910,7 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
           tags: z.array(z.object({
             name: z.string(),
             value: z.string()
-          }).strict()).optional().describe("Replace all page tags. Omit to preserve tags; [] removes all. Read get_page first and include any tags to keep. Use an empty value for a name-only tag. Can be updated without sending page content."),
+          }).strict()).optional().describe("Replace all page tags. Omit to preserve tags; [] removes all. Read get_page first and include any tags to keep. Use an empty value for a name-only tag. Can be updated without sending page content. To add or remove single tags, use update_tags."),
           include_content: z.boolean().optional().describe("Defaults to true. Set false for a short receipt without the saved page content (id, name, editor, revision_count, updated_at, tags, word_count, url)."),
           changelog: z.string().min(1).max(180).optional().describe("Optional: Revision changelog message shown in the page history (BookStack v26.09+; older servers ignore it)")
         }
@@ -1002,7 +1002,7 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
           tags: z.array(z.object({
             name: z.string(),
             value: z.string()
-          }).strict()).optional().describe("Tags for the shelf")
+          }).strict()).optional().describe("Replace all shelf tags. Omit to preserve tags; [] removes all. To add or remove single tags, use update_tags.")
         }
       },
       async (args) => {
@@ -1015,6 +1015,33 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
         });
         return {
           content: [{ type: "text", text: JSON.stringify(shelf) }]
+        };
+      }
+    );
+
+    const tagChangeSchema = z.object({
+      name: z.string().trim().min(1),
+      value: z.string().optional()
+    }).strict();
+    writeTool(
+      "update_tags",
+      {
+        description: "Add or remove tags on a page, book, chapter or shelf without resending the whole list. Reads the current tags, applies remove, then appends each add not already present; other tags and their order are kept. Saves only the tags: content, name, description and shelf books are unchanged. Returns the tags before and after.",
+        inputSchema: {
+          type: z.enum(["page", "book", "chapter", "shelf", "bookshelf"]).describe("Item type; bookshelf (as search results name it) means shelf"),
+          id: z.coerce.number().int().min(1),
+          add: z.array(tagChangeSchema).max(100).optional().describe("Tags to add. Omit value for a name-only tag. A tag with the same name and value is not added twice."),
+          remove: z.array(tagChangeSchema).max(100).optional().describe("Tags to remove: by name (every value) or by name and value. Applied before add, so remove a name and add it again to change its value.")
+        },
+        annotations: { idempotentHint: true }
+      },
+      async (args) => {
+        const result = await client.updateTags(args.type === "bookshelf" ? "shelf" : args.type, args.id, {
+          add: args.add,
+          remove: args.remove
+        });
+        return {
+          content: [{ type: "text", text: JSON.stringify(result) }]
         };
       }
     );

@@ -28,29 +28,141 @@ function validateUserIdFilters(query: string): void {
 }
 
 // Writes to one page through this process run one at a time: replace_in_page,
-// update_page and delete_page share this lock, so a replacement cannot read a page,
-// let another write from this server land, and then save over it. Other BookStack
-// clients are not covered; see BookStackClient.replaceInPage.
-const REPLACE_429_ATTEMPTS = 3;
+// update_page, update_tags, restore_revision and delete_page share this lock, so a
+// replacement cannot read a page, let another write from this server land, and
+// then save over it.
+// update_tags also serializes its read-merge-save on books, chapters and shelves,
+// under a key that names the type. Other BookStack clients are not covered; see
+// BookStackClient.replaceInPage.
+const SAVE_429_ATTEMPTS = 3;
 
-/** A replace_in_page save got HTTP 429, so BookStack did not apply it. */
+/** A read-modify-write save got HTTP 429, so BookStack did not apply it. */
 class SaveRateLimited extends Error {
   constructor(readonly retryAfterMs: number) {
     super('BookStack rate limited the save');
   }
 }
-const pageEditLocks = new Map<string, Promise<unknown>>();
+const editLocks = new Map<string, Promise<unknown>>();
 
-async function withPageEditLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
-  const previous = pageEditLocks.get(key) ?? Promise.resolve();
+async function withEditLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const previous = editLocks.get(key) ?? Promise.resolve();
   const run = previous.then(fn, fn);
   const settled = run.then(() => undefined, () => undefined);
-  pageEditLocks.set(key, settled);
+  editLocks.set(key, settled);
   try {
     return await run;
   } finally {
-    if (pageEditLocks.get(key) === settled) pageEditLocks.delete(key);
+    if (editLocks.get(key) === settled) editLocks.delete(key);
   }
+}
+
+/**
+ * Runs a read, recompute and save until the save is not rate limited. The save is
+ * never resent as-is: a 429 means BookStack did not apply it, so after the server's
+ * Retry-After delay the item is read again and the change recomputed, keeping any
+ * edit another client made during the wait. At most SAVE_429_ATTEMPTS attempts.
+ */
+async function retryReadModifyWrite<T>(tool: string, item: string, once: () => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await once();
+    } catch (error) {
+      if (!(error instanceof SaveRateLimited)) throw error;
+      if (attempt >= SAVE_429_ATTEMPTS) {
+        throw new PublicError(
+          `BookStack rate limited the save (HTTP 429) ${attempt} times. Nothing was saved; try again later.`
+        );
+      }
+      console.error(`${tool}: save rate limited (429); re-reading the ${item} in ${error.retryAfterMs}ms (attempt ${attempt + 1}/${SAVE_429_ATTEMPTS})`);
+      await sleep(error.retryAfterMs);
+    }
+  }
+}
+
+/** Items that carry tags, and their API path segment. */
+const TAGGABLE_PATHS = { page: 'pages', book: 'books', chapter: 'chapters', shelf: 'shelves' } as const;
+export type TaggableType = keyof typeof TAGGABLE_PATHS;
+const MAX_TAG_CHANGES = 100;
+
+export interface TagChanges {
+  /** Tags to append unless the same name and value is already present. A missing value is a name-only tag. */
+  add?: Array<{ name: string; value?: string }>;
+  /** Tags to remove: every tag with the name, or only the one with the name and value. */
+  remove?: Array<{ name: string; value?: string }>;
+}
+
+interface NormalizedTagChanges {
+  add: Tag[];
+  remove: Array<{ name: string; value?: string }>;
+}
+
+/**
+ * Trims names and values as BookStack's TagRepo does when it saves them, so a
+ * comparison with stored tags sees what BookStack would store. Refuses an empty
+ * request and blank names, which BookStack would silently drop.
+ */
+function normalizeTagChanges(changes: TagChanges): NormalizedTagChanges {
+  const add = changes.add ?? [];
+  const remove = changes.remove ?? [];
+  if (!Array.isArray(add) || !Array.isArray(remove)) {
+    throw new PublicError('add and remove must be lists of tags.');
+  }
+  if (add.length === 0 && remove.length === 0) {
+    throw new PublicError('Pass at least one tag in add or remove.');
+  }
+  if (add.length > MAX_TAG_CHANGES || remove.length > MAX_TAG_CHANGES) {
+    throw new PublicError(`add and remove take at most ${MAX_TAG_CHANGES} tags each.`);
+  }
+  const clean = (tag: { name: string; value?: string }, list: string, i: number) => {
+    if (typeof tag?.name !== 'string' || tag.name.trim() === '') {
+      throw new PublicError(`${list}[${i}].name must not be blank.`);
+    }
+    if (tag.value !== undefined && typeof tag.value !== 'string') {
+      throw new PublicError(`${list}[${i}].value must be a string.`);
+    }
+    return { name: tag.name.trim(), value: tag.value?.trim() };
+  };
+  return {
+    add: add.map((tag, i) => {
+      const { name, value } = clean(tag, 'add', i);
+      return { name, value: value ?? '' };
+    }),
+    remove: remove.map((tag, i) => {
+      const { name, value } = clean(tag, 'remove', i);
+      return value === undefined ? { name } : { name, value };
+    }),
+  };
+}
+
+/** A BookStack tag list reduced to name/value pairs; null if the item has none to read. */
+function plainTags(tags: unknown): Tag[] | null {
+  if (!Array.isArray(tags)) return null;
+  return tags.map(tag => ({
+    name: typeof tag?.name === 'string' ? tag.name : String(tag?.name ?? ''),
+    value: typeof tag?.value === 'string' ? tag.value : String(tag?.value ?? ''),
+  }));
+}
+
+function sameTags(a: Tag[], b: Tag[]): boolean {
+  return a.length === b.length && a.every((tag, i) => tag.name === b[i].name && tag.value === b[i].value);
+}
+
+/**
+ * Applies removals to the current list, then appends each addition whose name and
+ * value are not already present. Existing tags keep their order, and tags not named
+ * in remove are kept as they are. Names and values match exactly (case-sensitive).
+ * Removals that matched no tag are returned as notFound.
+ */
+export function mergeTags(current: Tag[], changes: TagChanges): { tags: Tag[]; notFound: Array<{ name: string; value?: string }> } {
+  const { add, remove } = normalizeTagChanges(changes);
+  const matches = (tag: Tag, removal: { name: string; value?: string }) =>
+    tag.name === removal.name && (removal.value === undefined || tag.value === removal.value);
+  const notFound = remove.filter(removal => !current.some(tag => matches(tag, removal)));
+  const tags = current.filter(tag => !remove.some(removal => matches(tag, removal)));
+  for (const tag of add) {
+    if (!tags.some(existing => existing.name === tag.name && existing.value === tag.value)) tags.push(tag);
+  }
+  return { tags, notFound };
 }
 
 /** The stored source an edit must be applied to, and the update field it saves through. */
@@ -941,7 +1053,7 @@ export class BookStackClient {
     if (!this.enableWrite) {
       throw new PublicError('Write operations are disabled. Set BOOKSTACK_ENABLE_WRITE=true to enable.');
     }
-    const response = await withPageEditLock(`${this.baseUrl}#${id}`, () => this.client.delete(`/pages/${id}`));
+    const response = await withEditLock(this.pageLockKey(id), () => this.client.delete(`/pages/${id}`));
     return response.data;
   }
 
@@ -958,7 +1070,7 @@ export class BookStackClient {
     if (!this.enableWrite) {
       throw new PublicError('Write operations are disabled. Set BOOKSTACK_ENABLE_WRITE=true to enable.');
     }
-    const response = await withPageEditLock(`${this.baseUrl}#${id}`, () => this.client.put(`/pages/${id}`, data));
+    const response = await withEditLock(this.pageLockKey(id), () => this.client.put(`/pages/${id}`, data));
     return options?.includeContent !== false
       ? await this.enhancePageResponse(response.data)
       : await this.pageWriteReceipt(response.data);
@@ -977,11 +1089,11 @@ export class BookStackClient {
    * before saving and the save is refused if revision_count or updated_at moved.
    * This narrows the window for a concurrent edit to be overwritten; it does not
    * close it. Writes to the same page through this process (replace_in_page,
-   * update_page, delete_page) are serialized.
+   * update_page, update_tags, delete_page) are serialized.
    *
    * The save is never resent as-is. A 429 on it means BookStack did not apply it,
    * so the whole read, check and recompute sequence runs again after the server's
-   * Retry-After delay, at most REPLACE_429_ATTEMPTS times; an edit made by another
+   * Retry-After delay, at most SAVE_429_ATTEMPTS times; an edit made by another
    * client during the wait is read and kept. Any other failure of the save (a
    * timeout, a 5xx) may or may not have been applied, so it is reported, not retried.
    */
@@ -995,22 +1107,90 @@ export class BookStackClient {
       throw new PublicError('Write operations are disabled. Set BOOKSTACK_ENABLE_WRITE=true to enable.');
     }
     const edits = normalizeEdits(data);
-    return await withPageEditLock(`${this.baseUrl}#${id}`, async () => {
-      for (let attempt = 1; ; attempt++) {
-        try {
-          return await this.replaceInPageOnce(id, edits, data.changelog, data.edits !== undefined);
-        } catch (error) {
-          if (!(error instanceof SaveRateLimited)) throw error;
-          if (attempt >= REPLACE_429_ATTEMPTS) {
-            throw new PublicError(
-              `BookStack rate limited the save (HTTP 429) ${attempt} times. Nothing was saved; try again later.`
-            );
-          }
-          console.error(`replace_in_page: save rate limited (429); re-reading the page in ${error.retryAfterMs}ms (attempt ${attempt + 1}/${REPLACE_429_ATTEMPTS})`);
-          await sleep(error.retryAfterMs);
-        }
+    return await withEditLock(this.pageLockKey(id), () => retryReadModifyWrite('replace_in_page', 'page',
+      () => this.replaceInPageOnce(id, edits, data.changelog, data.edits !== undefined)));
+  }
+
+  /** The edit lock key for a page, shared by every page write from this process. */
+  private pageLockKey(id: number): string {
+    return `${this.baseUrl}#${id}`;
+  }
+
+  /**
+   * Add and remove tags on a page, book, chapter or shelf without the caller
+   * resending the whole list: reads the current tags, merges the change with
+   * mergeTags, and saves only the tags. Nothing is saved when the merge leaves the
+   * list unchanged.
+   *
+   * A PUT that carries only tags leaves everything else alone: BaseRepo::update
+   * fills only the validated fields sent, keeps the description unless
+   * description or description_html is sent, and PageRepo::update keeps page
+   * content unless html or markdown is sent. BookshelfRepo::update reassigns a
+   * shelf's books only when the request has books.
+   *
+   * The read and save run under the same per-item lock as other writes from this
+   * process (for pages, the page edit lock), so parallel calls cannot lose each
+   * other's tags. Another BookStack client can still save between the read and the
+   * save. A 429 on the save re-reads and re-merges rather than resending the list.
+   */
+  async updateTags(type: TaggableType, id: number, changes: TagChanges): Promise<any> {
+    if (!this.enableWrite) {
+      throw new PublicError('Write operations are disabled. Set BOOKSTACK_ENABLE_WRITE=true to enable.');
+    }
+    if (!Object.hasOwn(TAGGABLE_PATHS, type)) {
+      throw new PublicError(`type must be one of ${Object.keys(TAGGABLE_PATHS).join(', ')}.`);
+    }
+    if (!Number.isInteger(id) || id < 1) throw new PublicError('id must be a positive integer.');
+    // Validate before any request, so a bad change never reaches BookStack.
+    normalizeTagChanges(changes);
+    const lockKey = type === 'page' ? this.pageLockKey(id) : `${this.baseUrl}#${type}:${id}`;
+    return await withEditLock(lockKey, () => retryReadModifyWrite('update_tags', type,
+      () => this.updateTagsOnce(type, id, changes)));
+  }
+
+  /** One read, merge and save. Throws SaveRateLimited if the save got a 429. */
+  private async updateTagsOnce(type: TaggableType, id: number, changes: TagChanges): Promise<any> {
+    const path = `/${TAGGABLE_PATHS[type]}/${id}`;
+    const item = (await this.client.get(path)).data;
+    const before = plainTags(item?.tags);
+    if (!before) {
+      throw new PublicError(`BookStack did not return the ${type}'s tags, so they cannot be merged safely. Nothing was saved.`);
+    }
+    const { tags, notFound } = mergeTags(before, changes);
+    const changed = !sameTags(before, tags);
+    let saved = item;
+    if (changed) {
+      try {
+        // retryOn429: false so the adapter never resends a list merged from a read
+        // that may be stale by then; updateTags re-reads instead.
+        saved = (await this.client.put(path, { tags }, { retryOn429: false })).data;
+      } catch (error) {
+        if (error instanceof BookStackRateLimitError) throw new SaveRateLimited(error.retryAfterMs);
+        throw error;
       }
-    });
+    }
+    const result: Record<string, unknown> = {
+      type,
+      id: item.id ?? id,
+      name: item.name,
+      changed,
+      before,
+      after: changed ? plainTags(saved?.tags) ?? tags : before,
+    };
+    if (notFound.length > 0) result.not_found = notFound;
+    // A tags-only page update increments revision_count once. A larger jump means
+    // another save landed between the read and this one, possibly with other tags.
+    if (changed && type === 'page' && typeof item.revision_count === 'number' &&
+        typeof saved?.revision_count === 'number' && saved.revision_count > item.revision_count + 1) {
+      result.warning = `revision_count moved from ${item.revision_count} to ${saved.revision_count}; ` +
+        'another edit may have been saved concurrently. Check the page tags.';
+    }
+    const target = { ...item, ...saved };
+    result.url = type === 'page' ? await this.generatePageUrl(target)
+      : type === 'chapter' ? await this.generateChapterUrl(target)
+      : type === 'book' ? this.generateBookUrl(target)
+      : this.generateShelfUrl(target);
+    return result;
   }
 
   /** One read, check, recompute and save. Throws SaveRateLimited if the save got a 429. */
@@ -1469,7 +1649,7 @@ export class BookStackClient {
     // The page lock is keyed by page, so look the page up before restoring.
     const revision = await this.client.get(`/revisions/${id}`);
     const pageId = revision.data.page_id;
-    return await withPageEditLock(`${this.baseUrl}#${pageId}`, async () => {
+    return await withEditLock(this.pageLockKey(pageId), async () => {
       await this.client.put(`/revisions/${id}`);
       return { restored: true, revision_id: id, page_id: pageId };
     });
