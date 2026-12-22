@@ -19,21 +19,87 @@ export function decodeHtmlEntities(text: string): string {
   });
 }
 
+// Characters kept after the first highlighted term when a snippet is cut, as many as
+// BookStack's previews show around each match.
+const MATCH_CONTEXT = 32;
+
+const isHighSurrogate = (code: number) => code >= 0xd800 && code <= 0xdbff;
+const isLowSurrogate = (code: number) => code >= 0xdc00 && code <= 0xdfff;
+
+/**
+ * An HTML snippet as plain text, with where its first highlighted (<strong>) span falls in
+ * that text. Tags are removed without adding a space, since highlighting can wrap part of a
+ * word; the pattern cannot span a `<`, so a stray one costs no backtracking. Character
+ * references are decoded between tags, and whitespace is collapsed.
+ */
+function readSnippet(html: string): { text: string; match?: { start: number; end: number } } {
+  // Pieces are joined once at the end: reading the end of a string built by appending would
+  // flatten it each time, which takes time in step with the square of its length.
+  const pieces: string[] = [];
+  let length = 0;
+  let afterSpace = true;
+  let start: number | undefined;
+  let end: number | undefined;
+  let from = 0;
+  const append = (raw: string) => {
+    let piece = decodeHtmlEntities(raw).replace(/\s+/g, ' ');
+    if (afterSpace && piece.startsWith(' ')) piece = piece.slice(1);
+    if (!piece) return;
+    pieces.push(piece);
+    length += piece.length;
+    afterSpace = piece.endsWith(' ');
+  };
+  for (const tag of html.matchAll(/<[^<>]*>/g)) {
+    append(html.slice(from, tag.index));
+    from = tag.index + tag[0].length;
+    if (end !== undefined) continue;
+    if (start === undefined) {
+      if (/^<strong\b/i.test(tag[0])) start = length;
+    } else if (/^<\/strong\b/i.test(tag[0])) {
+      // An empty span is no match; look for the next one.
+      if (length > start) end = length;
+      else start = undefined;
+    }
+  }
+  append(html.slice(from));
+  const text = pieces.join('').trimEnd();
+  if (start === undefined || end === undefined) return { text };
+  end = Math.min(end, text.length);
+  return start < end ? { text, match: { start, end } } : { text };
+}
+
 /**
  * An HTML snippet as compact plain text: tags removed, character references decoded and
- * whitespace collapsed. Text longer than `maxChars` is cut, at a space when one is near the
- * limit, and ends with "...".
+ * whitespace collapsed. Text longer than `maxChars` is cut to about that many characters,
+ * at spaces when they are near, with "..." marking each cut.
  *
- * Tags are removed without adding a space, since highlighting can wrap part of a word. The
- * pattern cannot span a `<`, so a stray one costs no backtracking.
+ * The cut keeps the start of the text unless that would drop the first highlighted term, or
+ * leave less than MATCH_CONTEXT characters after it. BookStack pads a preview before its
+ * first match when little of the item's text follows that match, so the match can sit near
+ * the end of a preview longer than `maxChars`; the text kept then ends after the match.
  */
 export function htmlSnippetToText(html: string, maxChars: number): string {
-  const text = decodeHtmlEntities(html.replace(/<[^<>]*>/g, '')).replace(/\s+/g, ' ').trim();
+  const { text, match } = readSnippet(html);
   if (text.length <= maxChars) return text;
-  let cut = text.lastIndexOf(' ', maxChars);
-  if (cut < maxChars * 0.75) cut = maxChars;
-  // Do not split a character outside the Basic Multilingual Plane.
-  const last = text.charCodeAt(cut - 1);
-  if (last >= 0xd800 && last <= 0xdbff) cut--;
-  return `${text.slice(0, cut).trimEnd()}...`;
+  let from = 0;
+  const keepTo = match ? Math.min(match.end + MATCH_CONTEXT, text.length) : 0;
+  if (match && keepTo > maxChars) {
+    from = Math.min(keepTo - maxChars, match.start);
+    // Start at a word when one starts near, and never inside a character.
+    if (from > 0 && text[from - 1] !== ' ') {
+      const space = text.indexOf(' ', from);
+      if (space !== -1 && space < Math.min(match.start, from + maxChars * 0.25)) from = space + 1;
+      else if (isLowSurrogate(text.charCodeAt(from))) from++;
+    }
+  }
+  const limit = from + maxChars;
+  let cut = text.length;
+  if (limit < text.length) {
+    cut = text.lastIndexOf(' ', limit);
+    if (cut < from + maxChars * 0.75 || (match && cut < match.end)) cut = limit;
+    // Do not split a character outside the Basic Multilingual Plane.
+    if (isHighSurrogate(text.charCodeAt(cut - 1))) cut--;
+  }
+  const kept = text.slice(from, cut).trim();
+  return `${from > 0 ? '...' : ''}${kept}${cut < text.length ? '...' : ''}`;
 }

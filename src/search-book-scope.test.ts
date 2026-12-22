@@ -417,10 +417,16 @@ test('search results carry BookStack\'s url and a short plain-text preview inste
         'it&#039;s net<strong>work</strong>-wide &#8212; &#x2713; &amp;lt;b&amp;gt;...',
     },
   };
+  // BookStack's preview of a long page whose only match is in its last sentence: with little
+  // text after the match, BookStack pads the preview before it, so the match ends it.
+  const steps = Array.from({ length: 26 }, (_, i) => `step${171 + i}`).join(' ');
   items[1] = {
     ...items[1],
     url: `${wiki}/books/vpn-guides/page/result-1`,
-    preview_html: { name: 'Result 1', content: `${'word '.repeat(80)}<strong>vpn</strong>` },
+    preview_html: {
+      name: 'Result 1',
+      content: `...0 ${steps}. Then connect with the <strong>VPN</strong> client and test it.`,
+    },
   };
   // items[2] carries neither, as BookStack before v21.12 sends results.
   const { server, client, bookLookups, baseUrl, refused } = await mockSearch(items);
@@ -437,9 +443,11 @@ test('search results carry BookStack\'s url and a short plain-text preview inste
     assert.ok(out.results.every((r: any) => !('preview_html' in r)));
     assert.deepEqual(first.tags, [{ name: 'env', value: 'prod' }]);
     assert.deepEqual(first.book, { id: 5, name: 'VPN guides', slug: 'vpn-guides' });
-    // A long preview is cut at a word to at most 200 characters, and says so.
-    assert.match(second.content_preview, /^(word ){39}word\.\.\.$/);
-    assert.ok(second.content_preview.length <= 203);
+    // A long preview is cut at a word to about 200 characters, and says so, keeping the
+    // matched term and the text after it.
+    assert.equal(second.content_preview,
+      `...${steps.slice(steps.indexOf('step178'))}. Then connect with the VPN client and test it.`);
+    assert.ok(second.content_preview.length <= 206);
     // Without BookStack's url, one is built from the book's slug as before.
     assert.equal(third.url, `${baseUrl}/books/five/page/result-2`);
     assert.equal('content_preview' in third, false);

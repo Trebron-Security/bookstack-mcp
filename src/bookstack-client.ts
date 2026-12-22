@@ -46,8 +46,9 @@ const BOOK_FILTER_SCAN_LIMIT = 500;
 // beyond about 8 KB, so a longer query cannot work. Refusing it up front also bounds the
 // time spent reading the query here, before BookStack is called.
 export const SEARCH_QUERY_MAX_LENGTH = 2000;
-// The longest content_preview a search result carries, in characters. BookStack's own
-// preview is about 260 characters of text around the matched terms, sent as HTML.
+// The most characters of text a search result's content_preview keeps, not counting the
+// "..." that marks each cut. BookStack's own preview is about 260 characters of text around
+// the matched terms, sent as HTML; the cut keeps the first matched term.
 const SEARCH_PREVIEW_MAX_CHARS = 200;
 
 function checkSearchQueryLength(query: string): void {

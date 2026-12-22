@@ -34,8 +34,34 @@ test('long text is cut at a word near the limit and marked', () => {
   assert.equal(cut, 'x'.repeat(19) + '...');
 });
 
+test('a cut keeps the first highlighted term and the text after it', () => {
+  const steps = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => `step${from + i}`).join(' ');
+  // BookStack's preview of a long page whose only match is in its last sentence. With little
+  // text after the match, BookStack pads the preview before it, so the match ends it.
+  const page = `...0 ${steps(171, 196)}. Then connect with the <strong>VPN</strong> client and test it.`;
+  assert.equal(htmlSnippetToText(page, 200), `...${steps(178, 196)}. Then connect with the VPN client and test it.`);
+  // A short description matched near its end: BookStack pads it from the start.
+  const items = Array.from({ length: 34 }, (_, i) => `item${i}`).join(' ');
+  const description = `${items} it <strong>vpn</strong> ${'z'.repeat(20)}`;
+  assert.equal(htmlSnippetToText(description, 200), `...${items.slice(items.indexOf('item10'))} it vpn ${'z'.repeat(20)}`);
+
+  // With more text after the match, the cut keeps 32 characters after it, at a word.
+  const middle = htmlSnippetToText(`${'a '.repeat(150)}<strong>vpn</strong>${' b'.repeat(150)}`, 200);
+  assert.equal(middle, `...${'a '.repeat(82)}vpn${' b'.repeat(16)}...`);
+  // A match near the start keeps the start, as text without a match does.
+  assert.equal(htmlSnippetToText(`the <strong>vpn</strong> ${'word '.repeat(80)}`, 200), `the vpn ${'word '.repeat(37)}word...`);
+  // Only the first match counts, and an empty span is none.
+  assert.equal(htmlSnippetToText(`<strong></strong>${'word '.repeat(60)}<strong>vpn</strong> <strong>x</strong>`, 200),
+    `...${'word '.repeat(39)}vpn x`);
+  // A match longer than the limit is cut inside.
+  assert.equal(htmlSnippetToText(`a <strong>${'x'.repeat(300)}</strong>`, 200), `...${'x'.repeat(200)}...`);
+  // The kept text does not start inside a character outside the Basic Multilingual Plane.
+  assert.equal(htmlSnippetToText(`${'\u{1F600}'.repeat(150)}<strong>vpn</strong>`, 20), `...${'\u{1F600}'.repeat(8)}vpn`);
+});
+
 test('reading a snippet takes time in step with its length', () => {
-  for (const html of ['<'.repeat(200_000), '&#'.repeat(100_000), '<a'.repeat(100_000) + '>']) {
+  const tags = ['<'.repeat(200_000), '&#'.repeat(100_000), '<a'.repeat(100_000) + '>', '<strong>a</strong> '.repeat(100_000)];
+  for (const html of tags) {
     const started = performance.now();
     htmlSnippetToText(html, 200);
     const elapsed = performance.now() - started;
