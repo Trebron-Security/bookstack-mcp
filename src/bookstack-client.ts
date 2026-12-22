@@ -982,9 +982,8 @@ export class BookStackClient {
    * edited and saved back would turn includes into static copies and drop filtered content.
    */
   private async pageWriteEcho(page: any): Promise<any> {
-    const hasStoredMarkdown = typeof page?.markdown === 'string' && page.markdown !== '';
-    const isEmptyMarkdownPage = page?.editor === 'markdown' && !hasNonBlankText(page?.raw_html) && !hasNonBlankText(page?.html);
-    if (hasStoredMarkdown || isEmptyMarkdownPage) {
+    // The same rule replace_in_page edits by, so an echo is always the source it would edit.
+    if (hasMarkdownSource(page)) {
       return await this.enhancePageResponse(page, { format: 'markdown' });
     }
     if (typeof page?.raw_html === 'string') {

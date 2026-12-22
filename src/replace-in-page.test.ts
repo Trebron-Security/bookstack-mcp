@@ -43,6 +43,8 @@ function seedPages(): Record<number, MockPage> {
     // Genuinely empty Markdown pages, with and without raw_html in the response.
     16: base(16, { editor: 'markdown', raw_html: '' }),
     17: base(17, { editor: 'markdown' }),
+    // Only whitespace stored as HTML: still an empty Markdown page, as the write echo reads it.
+    19: base(19, { editor: 'markdown', raw_html: '\n', html: '\n' }),
     // HTML source on a Markdown-editor page from a BookStack without raw_html.
     18: base(18, { editor: 'markdown', html: '<p>Old BookStack HTML</p>' }),
   };
@@ -183,6 +185,7 @@ test('replace_in_page edits one exact occurrence and preserves everything else',
     await t.test('an empty Markdown page still reports not found and writes nothing', async () => {
       await fails({ id: 16, old_text: 'Anything', new_text: 'x' }, /not found/);
       await fails({ id: 17, old_text: 'Anything', new_text: 'x' }, /not found/);
+      await fails({ id: 19, old_text: '\n', new_text: '<p>x</p>' }, /not found/);
     });
 
     await t.test('HTML source on a Markdown-editor page without raw_html is refused, not reported missing', async () => {
