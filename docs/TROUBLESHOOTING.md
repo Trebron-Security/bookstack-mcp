@@ -40,7 +40,7 @@ Start with the first step that fails. Keep tokens and secrets out of screenshots
 | Attributes/includes lost after editing | Use `format: "raw"` for WYSIWYG source, not rendered `html`. Recover original source from page history if necessary |
 | Markdown source disappeared | Saving `html` clears Markdown. Restore from history and edit Markdown pages via `markdown` |
 | Links disappeared from a book, chapter, or shelf description | `description` is plain text and replaces the stored HTML. Send `description_html` instead |
-| Tags disappeared | Supplying `tags` replaces the full list. Read existing tags first; omit the field to preserve them |
+| Tags disappeared | Supplying `tags` replaces the full list. Read existing tags first; omit the field to preserve them. To add or remove single tags, use [`update_tags`](TOOLS.md#update-tags-only), which keeps the rest |
 | Changelog / comments / revisions unavailable | Revision `changelog` requires BookStack v26.09+ (older versions ignore it); comment endpoints need v25.11+; revision tools need v26.12+ |
 | PDF/ZIP download asks for login | It is a BookStack web-export URL, not a local file or token-bearing download. Authenticate in the browser |
 | 429 / `BOOKSTACK_RATE_LIMITED` | Reduce parallel work and check other clients sharing the token. Default concurrency is four per base URL/process. The 60-second API budget includes queue/backoff; extending it does not raise the wiki's rate limit |

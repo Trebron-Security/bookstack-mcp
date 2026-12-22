@@ -46,7 +46,7 @@ Most list tools default to `offset: 0`, `count: 50`, with count capped at 500 wh
 
 ## Write tools
 
-These 24 tools appear only when [write-mode requirements](CONFIGURATION.md#credentials-and-permissions) are met. Two more, the upload tools in the table, also need [upload slots](CONFIGURATION.md#file-upload-slots) turned on. Tool visibility is not a grant of BookStack permission.
+These 25 tools appear only when [write-mode requirements](CONFIGURATION.md#credentials-and-permissions) are met. Two more, the upload tools in the table, also need [upload slots](CONFIGURATION.md#file-upload-slots) turned on. Tool visibility is not a grant of BookStack permission.
 
 | Tool | Purpose / important behavior |
 |---|---|
@@ -55,6 +55,7 @@ These 24 tools appear only when [write-mode requirements](CONFIGURATION.md#crede
 | `create_page` / `update_page` / `delete_page` | Manage page source, location, order (`priority`), tags, and revision summary; create/update support optional short receipts (see below) |
 | `replace_in_page` | Replace one exact occurrence of text in a page's stored source, without resending the page |
 | `create_shelf` / `update_shelf` / `delete_shelf` | Manage shelf metadata and book membership |
+| `update_tags` | Add or remove tags on a page, book, chapter, or shelf while keeping the others ([details](#update-tags-only)) |
 | `create_attachment` / `update_attachment` / `delete_attachment` | Create **link** attachments, update metadata, or delete; file uploads use `create_file_attachment` |
 | `create_image` / `delete_image` | Upload gallery image bytes from a file/URL, or delete an image and thumbnails |
 | `create_upload_slot` / `create_file_attachment` | HTTP only, opt-in: get a one-time URL to send a file to, then attach it to a page ([details](#attach-a-file)) |
@@ -173,7 +174,7 @@ For several changes to one page, pass `edits` instead of `old_text` and `new_tex
 
 **HTML pages and `id` attributes.** When BookStack saves HTML, it adds `id="bkmrk-..."` to new paragraphs, headings and other blocks. Text you've just inserted with an opening tag such as `<p>` won't match the same way on the next call. Match on text inside an element (`Restart the service.`) rather than on its tags, or read the page with `format: "raw"` before the next edit. Markdown pages aren't affected.
 
-BookStack's API has no conditional update. The server reads the page again just before saving and refuses if `revision_count` or `updated_at` changed. Writes to the same page from this server (`replace_in_page`, `update_page` and `delete_page`) run one at a time. A later full-content `update_page` can still replace an earlier edit; callers must avoid submitting stale page snapshots.
+BookStack's API has no conditional update. The server reads the page again just before saving and refuses if `revision_count` or `updated_at` changed. Writes to the same page from this server (`replace_in_page`, `update_page`, `update_tags`, `restore_revision` and `delete_page`) run one at a time. A later full-content `update_page` can still replace an earlier edit; callers must avoid submitting stale page snapshots.
 
 The save is never resent as it was. If BookStack answers it with HTTP 429, nothing was saved, so the server waits for the `Retry-After` delay, reads the page again and recomputes the edit, up to three attempts in all; a save another client made during the wait is kept. A save that fails any other way (a timeout or a server error) may or may not have been applied, so it is reported rather than retried.
 
@@ -181,7 +182,20 @@ That narrows the window in which another client's save can be overwritten; it do
 
 ### Update tags only
 
-Read the existing tags, then send the complete desired list to `update_page` or `update_book`:
+To add or remove some tags and keep the rest, call `update_tags` with the item's `type` (`page`, `book`, `chapter`, or `shelf`) and `id`. The server reads the current tags, applies the change, and saves only the tag list, so you don't resend the tags you keep:
+
+```json
+{"type": "page", "id": 42, "remove": [{"name": "Environment"}], "add": [{"name": "Environment", "value": "Production"}, {"name": "Reviewed"}]}
+```
+
+- `remove` takes a `name` to remove that tag with any value, or a `name` and `value` to remove only that pair. Removals apply first. Each `add` is then appended after the existing tags unless a tag with the same name and value is already there. To change a value, remove the name and add it again, as above; the tag moves to the end of the list.
+- Omit `value` in `add` for a name-only tag. Names and values match exactly, including case, after surrounding spaces are trimmed (BookStack trims them when saving). Tags you don't name are kept as they are.
+- A name or value in `add` may be at most 191 characters after trimming, the column size BookStack creates. BookStack would cut a longer one short without an error, and the shortened tag would then never match a repeat of the call, so the server refuses it before saving anything. `remove` has no length limit.
+- The response is compact: `type`, `id`, `name`, `changed`, `before`, `after`, and `url`, plus `not_found` listing removals that matched no tag. If the change leaves the list as it was, nothing is saved and `changed` is `false`. If the tags BookStack reports as saved differ from the ones sent, `after` shows the saved ones and a `warning` says so.
+- Only the tags are sent. Page content and editor source, names, descriptions, locations, and a shelf's books are unchanged. As with any page update, BookStack increases the page's `revision_count`.
+- Writes from this server to the same item run one at a time: `update_tags` waits for other `update_tags` calls and for `update_book`, `update_chapter`, or `update_shelf` on that item, and on pages for every other page write. So a parallel call from this server cannot slip in between the read and the save and lose tags. Another BookStack client can still save in between; on pages, a `revision_count` jump of more than one adds a `warning`. If BookStack answers the save with HTTP 429, the server waits, reads the tags again, and reapplies the change, up to three attempts.
+
+To replace the whole list instead, send `tags` to `update_page`, `update_book`, `update_chapter`, or `update_shelf`:
 
 ```json
 {"id": 42, "tags": [{"name": "Environment", "value": "Production"}, {"name": "Reviewed", "value": ""}]}

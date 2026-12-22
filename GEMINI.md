@@ -16,7 +16,7 @@ Writes are optional and may be unavailable. Inspect the live tool schemas and th
 - Read the page and check its `editor`. For WYSIWYG pages use `get_page` with `format: "raw"`, then `update_page.html`. For Markdown pages use `format: "markdown"`, then `update_page.markdown`. Saving HTML clears stored Markdown. To change one passage, use `replace_in_page` with text copied exactly from that source instead of resending the page.
 - Pass `include_content: false` to `create_page` and `update_page` for a short receipt (`id`, `revision_count`, `updated_at`, `url`, `tags`) when you only need to confirm the save. Omit the option or pass `true` when you need the saved content, for example after converting formats; it comes back in the page's own format, so check `content_format`.
 - Fetch all content chunks before replacing source. Preserve existing content outside the requested edit, and check for concurrent changes.
-- Omit `tags` to preserve them. Supplying tags replaces the entire list; include every tag to keep. `[]` removes all tags, and an empty tag value means a name-only tag.
+- To add or remove a few tags, use `update_tags`; it keeps the tags you don't name. On the create and update tools, omit `tags` to preserve them. Supplying tags there replaces the entire list; include every tag to keep. `[]` removes all tags, and an empty tag value means a name-only tag.
 - Use clear headings and descriptive titles. Revision `changelog` text is optional and supported by BookStack v26.09+.
 - Image uploads do not automatically insert an image into page content. Deleting images can break existing references; permanent recycle-bin deletion is irreversible.
 
