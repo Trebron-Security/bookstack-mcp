@@ -36,9 +36,16 @@ function perTypeWindow(items: Item[], offset: number, count: number): number[] {
  * By default it pages one ranked list across all types, as BookStack v25.11 and later do.
  * With perType it pages as earlier versions do: one query per content type, each paged
  * with page/count, merged and sorted by score, so a page can hold up to count of each type.
+ *
+ * GET /api/search/book/{id} answers 404, as before v26.09, unless bookSearch is set. Then it
+ * searches as BookStack v26.09's book search does: only that book's pages and chapters (a
+ * {type:...} term narrows them), validated and paged like /api/search, with an exact total.
+ * bookSearchStatus makes it answer with that status instead. Every call to that path is
+ * recorded in bookRequests, whichever way it answers.
  */
-async function mockSearch(items: Item[], options: { ignorePage?: boolean; perType?: boolean } = {}) {
+async function mockSearch(items: Item[], options: { ignorePage?: boolean; perType?: boolean; bookSearch?: boolean; bookSearchStatus?: number } = {}) {
   const requests: URLSearchParams[] = [];
+  const bookRequests: { book: number; params: URLSearchParams }[] = [];
   const refused: string[] = [];
   const server = createServer((req, res) => {
     const url = new URL(req.url!, 'http://bookstack.test');
@@ -47,12 +54,18 @@ async function mockSearch(items: Item[], options: { ignorePage?: boolean; perTyp
       res.end(JSON.stringify({ data: [{ id: 5, slug: 'five' }, { id: 1, slug: 'one' }], total: 2 }));
       return;
     }
-    if (url.pathname !== '/api/search') {
+    const bookRoute = /^\/api\/search\/book\/(\d+)$/.exec(url.pathname);
+    if (bookRoute) bookRequests.push({ book: Number(bookRoute[1]), params: url.searchParams });
+    if (bookRoute && options.bookSearchStatus) {
+      res.writeHead(options.bookSearchStatus).end(JSON.stringify({ error: { message: 'Server error' } }));
+      return;
+    }
+    if (!(url.pathname === '/api/search' || (bookRoute && options.bookSearch))) {
       res.writeHead(404).end('{}');
       return;
     }
     const params = url.searchParams;
-    requests.push(params);
+    if (!bookRoute) requests.push(params);
     const query = params.get('query') ?? '';
     const count = params.get('count');
     const page = params.get('page');
@@ -69,9 +82,15 @@ async function mockSearch(items: Item[], options: { ignorePage?: boolean; perTyp
       return;
     }
     const types = /\{type:([^}]*)\}/.exec(query)?.[1].split('|');
-    const matching = types ? items.filter(item => types.includes(item.type)) : items;
     const size = count ? +count : 20;
     const from = ((options.ignorePage || !page ? 1 : +page) - 1) * size;
+    if (bookRoute) {
+      const inBook = ['page', 'chapter'].filter(type => !types || types.includes(type));
+      const found = items.filter(item => item.book_id === Number(bookRoute[1]) && inBook.includes(item.type));
+      res.end(JSON.stringify({ data: found.slice(from, from + size), total: found.length }));
+      return;
+    }
+    const matching = types ? items.filter(item => types.includes(item.type)) : items;
     if (options.perType) {
       const searched = types ?? ['bookshelf', 'book', 'chapter', 'page'];
       const merged = searched.flatMap(type => matching.filter(item => item.type === type).slice(from, from + size));
@@ -86,7 +105,7 @@ async function mockSearch(items: Item[], options: { ignorePage?: boolean; perTyp
   const baseUrl = `http://127.0.0.1:${(server.address() as any).port}`;
   const client = new BookStackClient({ baseUrl, tokenId: 't', tokenSecret: 't', privateSlugCache: true });
   const pages = (since = 0) => requests.slice(since).map(p => ({ count: p.get('count'), page: p.get('page') ?? '1' }));
-  return { server, client, requests, refused, pages, baseUrl };
+  return { server, client, requests, bookRequests, refused, pages, baseUrl };
 }
 
 const close = (server: Server) => new Promise<void>(resolve => server.close(() => resolve()));
@@ -127,8 +146,11 @@ test('a book filter reports when it stopped at the scan limit, and not when the 
     assert.equal(out.book_filter.scanned, 500);
     assert.equal(out.book_filter.truncated, true);
     assert.match(out.book_filter.note, /only 500 of its highest-ranked matches across the wiki/);
+    assert.match(out.book_filter.note, /before v26\.09/);
     assert.deepEqual(deep.pages(), ['1', '2', '3', '4', '5'].map(page => ({ count: '100', page })));
     assert.deepEqual(deep.refused, []);
+    // The book search route was tried first; its 404 is what sent the search to the scan.
+    assert.deepEqual(deep.bookRequests.map(r => r.book), [5]);
   } finally {
     await close(deep.server);
   }
@@ -153,6 +175,70 @@ test('a book filter reports when it stopped at the scan limit, and not when the 
     assert.equal(out.book_filter.truncated, true);
   } finally {
     await close(stuck.server);
+  }
+});
+
+test('on BookStack v26.09+ a book filter uses the book search, so matches past the scan limit are found', async () => {
+  // As in the test above, book 5 holds only results ranked 520 and 600 of the whole wiki.
+  const deep = await mockSearch(ranked(700, rank => rank === 520 || rank === 600 ? 5 : 1), { bookSearch: true });
+  try {
+    const out = await deep.client.searchPages('vpn', { bookId: 5 });
+    assert.deepEqual(ids(out), [521, 601]);
+    assert.deepEqual(out.book_filter, { book_id: 5 });
+    assert.ok(Object.keys(out).indexOf('book_filter') < Object.keys(out).indexOf('results'));
+    assert.match(out.results[0].url, /\/books\/five\/page\/result-520$/);
+    // One request to the book search; the wiki-wide search is never read.
+    assert.equal(deep.requests.length, 0);
+    assert.equal(deep.bookRequests.length, 1);
+    const [sent] = deep.bookRequests;
+    assert.equal(sent.book, 5);
+    assert.equal(sent.params.get('query'), '{type:page} vpn');
+    assert.equal(sent.params.get('count'), '20');
+    assert.equal(sent.params.has('page'), false);
+    assert.equal(sent.params.has('offset'), false);
+
+    // A book with no matches is an empty result, not a reason to scan.
+    const none = await deep.client.searchContent('vpn {book_id:7}');
+    assert.deepEqual(none.results, []);
+    assert.deepEqual(none.book_filter, { book_id: 7 });
+    assert.equal(deep.requests.length, 0);
+    assert.deepEqual(deep.refused, []);
+  } finally {
+    await close(deep.server);
+  }
+
+  // Book 5 holds every tenth of 1,200 results, a third of them chapters: 120 in the book.
+  const items = ranked(1200, rank => rank % 10 === 0 ? 5 : 1, rank => rank % 30 === 0 ? 'chapter' : 'page');
+  const wide = await mockSearch(items, { bookSearch: true });
+  const inBook = items.filter(item => item.book_id === 5);
+  try {
+    // offset and count count results within the book, read 100 at a time from BookStack.
+    const window = await wide.client.searchContent('vpn', { bookId: 5, count: 150, offset: 30 });
+    assert.deepEqual(ids(window), inBook.slice(30).map(item => item.id));
+    assert.ok(window.results.some((r: any) => r.type === 'chapter'), 'chapters are searched too');
+    assert.deepEqual(wide.bookRequests.map(r => [r.params.get('query'), r.params.get('count'), r.params.get('page') ?? '1']),
+      [['{type:page|chapter} vpn', '100', '1'], ['{type:page|chapter} vpn', '100', '2']]);
+
+    // A one-page window is one request, and a {type:...} term narrows the book search.
+    const since = wide.bookRequests.length;
+    const chapters = await wide.client.searchContent('{type:chapter} vpn', { bookId: 5, count: 10, offset: 10 });
+    assert.deepEqual(ids(chapters), inBook.filter(item => item.type === 'chapter').slice(10, 20).map(item => item.id));
+    assert.deepEqual(wide.bookRequests.slice(since).map(r => r.params.get('page')), ['2']);
+    assert.equal(wide.requests.length, 0);
+    assert.deepEqual(wide.refused, []);
+  } finally {
+    await close(wide.server);
+  }
+
+  // Only a 404, a route that does not exist, falls back to the scan. Any other failure is
+  // reported, rather than answered from a partial wiki-wide scan.
+  const failing = await mockSearch(items, { bookSearchStatus: 500 });
+  try {
+    await assert.rejects(failing.client.searchPages('vpn', { bookId: 5 }), /HTTP 500/);
+    assert.equal(failing.bookRequests.length, 1);
+    assert.equal(failing.requests.length, 0);
+  } finally {
+    await close(failing.server);
   }
 });
 

@@ -38,8 +38,9 @@ function validateUserIdFilters(query: string): void {
 const SEARCH_PAGE_MAX = 100;
 const SEARCH_DEFAULT_COUNT = 20;
 const SEARCH_MAX_COUNT = 500;
-// BookStack search cannot scope to a book, so a book filter is applied here to at most
-// this many top-ranked wiki-wide results; lower-ranked matches in the book are not seen.
+// BookStack before v26.09 cannot search within a book, so there a book filter is applied
+// here to at most this many top-ranked wiki-wide results; lower-ranked matches in the book
+// are not seen. From v26.09, GET /search/book/{id} searches the book itself.
 const BOOK_FILTER_SCAN_LIMIT = 500;
 // A search query travels in the URL of a GET request, which web servers commonly refuse
 // beyond about 8 KB, so a longer query cannot work. Refusing it up front also bounds the
@@ -1113,24 +1114,46 @@ export class BookStackClient {
       };
     }
 
+    // Ahead of the results in each response, so it is read before them.
+    const inBook = await this.searchInBook(searchQuery, bookId, offset, count);
+    if (inBook) {
+      const { results, ...summary } = await this.enhanceSearchResults(inBook, query);
+      return { ...summary, book_filter: { book_id: bookId }, results };
+    }
+
     const scan = await this.searchWithinBook(searchQuery, bookId, offset, count);
     const { results, ...summary } = await this.enhanceSearchResults(scan.results, query);
     const bookFilter: Record<string, unknown> = { book_id: bookId, scanned: scan.scanned };
     if (scan.truncated) {
       bookFilter.truncated = true;
-      bookFilter.note = `BookStack search cannot filter by book, so only ${scan.scanned} of its ` +
-        `highest-ranked matches across the wiki were checked here; matches in this book that rank ` +
+      bookFilter.note = `This BookStack version (before v26.09) cannot search within a book, so only ${scan.scanned} ` +
+        `of its highest-ranked matches across the wiki were checked here; matches in this book that rank ` +
         `lower may be missing. Add more specific search terms to find them.`;
     }
-    // Ahead of the results, so it is read before them.
     return { ...summary, book_filter: bookFilter, results };
   }
 
-  /** One BookStack search page. `count` must be 1-100. */
-  private async fetchSearchPage(query: string, page: number, count: number): Promise<{ results: SearchResult[]; total?: number }> {
+  /**
+   * Ranked results [offset, offset + count) of a search within one book, from the
+   * GET /search/book/{id} endpoint BookStack added in v26.09. It applies the book in SQL to
+   * pages and chapters (a {type:...} term can narrow them) and pages like /search, so every
+   * match in the book can be reached. Returns null where the route does not exist: earlier
+   * versions answer HTTP 404, while a book with no matches answers 200 with none.
+   */
+  private async searchInBook(query: string, bookId: number, offset: number, count: number): Promise<SearchResult[] | null> {
+    try {
+      return await this.searchWindow(query, offset, count, `/search/book/${bookId}`);
+    } catch (error) {
+      if (safeErrorDetails(error).status === 404) return null;
+      throw error;
+    }
+  }
+
+  /** One BookStack search page, from /search or a scoped search path. `count` must be 1-100. */
+  private async fetchSearchPage(query: string, page: number, count: number, path = '/search'): Promise<{ results: SearchResult[]; total?: number }> {
     const params: Record<string, string | number> = { query, count };
     if (page > 1) params.page = page;
-    const response = await this.client.get('/search', { params });
+    const response = await this.client.get(path, { params });
     const body = response.data;
     const results: SearchResult[] = Array.isArray(body) ? body : Array.isArray(body?.data) ? body.data : [];
     return { results, total: typeof body?.total === 'number' ? body.total : undefined };
@@ -1140,22 +1163,27 @@ export class BookStackClient {
    * Ranked results [offset, offset + count) of a search. On a BookStack that pages each
    * content type separately (before v25.11), that window is taken from each type's ranked
    * results, so up to `count` results of each type are returned.
+   *
+   * `bookPath` reads a book search (GET /search/book/{id}) instead of /search. That route
+   * exists only from v26.09, which ranks all types together, so per-type paging is never
+   * looked for there.
    */
-  private async searchWindow(query: string, offset: number, count: number): Promise<SearchResult[]> {
+  private async searchWindow(query: string, offset: number, count: number, bookPath?: string): Promise<SearchResult[]> {
+    const path = bookPath ?? '/search';
     // The common case, a window that is exactly one BookStack page, is one request. The page
     // is returned whole: if it holds more than `count`, BookStack paged per type, and every
     // result in it is in that type's window. Cutting it would lose them for good, because
     // the next offset asks for the next page of each type.
     if (count <= SEARCH_PAGE_MAX && offset % count === 0) {
-      return (await this.fetchSearchPage(query, offset / count + 1, count)).results;
+      return (await this.fetchSearchPage(query, offset / count + 1, count, path)).results;
     }
     const firstPage = Math.floor(offset / SEARCH_PAGE_MAX) + 1;
     const lastPage = Math.floor((offset + count - 1) / SEARCH_PAGE_MAX) + 1;
     const collected: SearchResult[] = [];
     let perType = false;
     for (let page = firstPage; page <= lastPage; page++) {
-      const { results, total } = await this.fetchSearchPage(query, page, SEARCH_PAGE_MAX);
-      perType ||= results.length > SEARCH_PAGE_MAX;
+      const { results, total } = await this.fetchSearchPage(query, page, SEARCH_PAGE_MAX, path);
+      perType ||= !bookPath && results.length > SEARCH_PAGE_MAX;
       collected.push(...results);
       if (isLastSearchPage(results, page, SEARCH_PAGE_MAX, total)) break;
     }
@@ -1164,7 +1192,7 @@ export class BookStackClient {
     // No page held more than 100. Read from BookStack's first page, that means its pages
     // split one ranked list, whichever way it pages. A later page with several types in it
     // does not show which way, so ask.
-    if (!perType && firstPage > 1 && new Set(unique.map((result) => result.type)).size > 1) {
+    if (!bookPath && !perType && firstPage > 1 && new Set(unique.map((result) => result.type)).size > 1) {
       perType = await this.searchPagesPerType(query);
     }
     if (!perType) return unique.slice(start, start + count);
@@ -1186,9 +1214,10 @@ export class BookStackClient {
   }
 
   /**
-   * BookStack search has no book filter (it ignores {book_id:N} and searches the whole
-   * wiki), so read the ranked wiki-wide results a page at a time and keep those in the
-   * book, until the requested window is filled, the results run out, or
+   * For BookStack before v26.09, which has no book search route (see searchInBook) and
+   * whose search has no book filter (it ignores {book_id:N} and searches the whole wiki):
+   * read the ranked wiki-wide results a page at a time and keep those in the book, until
+   * the requested window is filled, the results run out, or
    * BOOK_FILTER_SCAN_LIMIT results have been checked. Every result returned belongs to
    * the book; matches ranked below the scan limit are missed, which `truncated` reports.
    * The scan reads pages in the same order on every call, so `offset` within the book is
