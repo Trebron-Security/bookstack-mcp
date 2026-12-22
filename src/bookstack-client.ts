@@ -93,6 +93,15 @@ function sliceContent(content: string, options?: { offset?: number; limit?: numb
 
 const MAX_EDITS = 50;
 
+// BookStack's `/search` validates `count` as an integer from 1 to 100.
+const SEARCH_MAX_COUNT = 100;
+const DAY_MS = 24 * 60 * 60 * 1000;
+/** get_recent_changes bounds, shared by the tool schema and the client. */
+export const RECENT_CHANGES_MAX_LIMIT = 100;
+export const RECENT_CHANGES_MAX_DAYS = 3650;
+// At most this many `/search` pages (of SEARCH_MAX_COUNT) are read per call.
+const RECENT_CHANGES_MAX_PAGES = 10;
+
 export interface PageEdit {
   old_text: string;
   new_text: string;
@@ -1189,15 +1198,23 @@ export class BookStackClient {
     limit?: number;
     days?: number;
   }): Promise<any> {
-    const limit = Math.min(options?.limit || 20, 100);
-    const days = options?.days || 30;
+    const limit = options?.limit ?? 20;
+    const days = options?.days ?? 30;
     const type = options?.type || 'all';
-    
-    // Calculate date threshold
-    const dateThreshold = new Date();
-    dateThreshold.setDate(dateThreshold.getDate() - days);
-    const dateFilter = dateThreshold.toISOString().split('T')[0]; // YYYY-MM-DD format
-    
+    // The tool schema enforces these too. Checked here as well because an
+    // out-of-range `days` makes the Date below invalid (toISOString throws) or
+    // yields a year BookStack cannot parse, and a bad `limit` would slice wrongly.
+    if (!Number.isInteger(limit) || limit < 1 || limit > RECENT_CHANGES_MAX_LIMIT) {
+      throw new PublicError(`limit must be a whole number from 1 to ${RECENT_CHANGES_MAX_LIMIT}.`);
+    }
+    if (!Number.isInteger(days) || days < 1 || days > RECENT_CHANGES_MAX_DAYS) {
+      throw new PublicError(`days must be a whole number from 1 to ${RECENT_CHANGES_MAX_DAYS}.`);
+    }
+
+    // Threshold as a UTC calendar date (YYYY-MM-DD), computed entirely in UTC so
+    // it does not shift a day with the MCP server's local timezone.
+    const dateFilter = new Date(Date.now() - days * DAY_MS).toISOString().slice(0, 10);
+
     // Build search query for recent changes. BookStack's search syntax uses
     // `{updated_after:YYYY-MM-DD}` — NOT `{updated_at:>=...}` (that token does
     // not exist, and BookStack silently ignores unknown `{...}` filters and
@@ -1208,20 +1225,44 @@ export class BookStackClient {
       searchQuery = `{type:${type}} ${searchQuery}`;
     }
 
-    const params = {
-      query: searchQuery,
-      count: limit
+    // A filter-only search has no relevance score and BookStack adds no ORDER
+    // BY, so matches come back in storage order, not by date. Taking the first
+    // `limit` would return arbitrary changes from the window rather than the
+    // newest. So read the whole window (bounded), sort, then keep `limit`.
+    // `/search` pages with `page` (it ignores `offset`) and rejects a `count`
+    // over 100 with HTTP 422. Older BookStack versions page each entity type
+    // separately when no type is given, so one page can hold more than `count`
+    // results; the slice below keeps `returned` within `limit`.
+    const fetchPage = async (page: number) => {
+      const response = await this.client.get('/search', {
+        params: { query: searchQuery, count: SEARCH_MAX_COUNT, page }
+      });
+      const data = response.data;
+      const results: SearchResult[] = Array.isArray(data?.data) ? data.data : Array.isArray(data) ? data : [];
+      return { results, total: typeof data?.total === 'number' ? data.total : undefined };
     };
-
-    const response = await this.client.get('/search', { params });
-    const results = response.data.data || response.data;
+    const first = await fetchPage(1);
+    const total = first.total ?? first.results.length;
+    const pages = Math.min(Math.ceil(total / SEARCH_MAX_COUNT), RECENT_CHANGES_MAX_PAGES);
+    const rest = await Promise.all(
+      Array.from({ length: Math.max(0, pages - 1) }, (_, i) => fetchPage(i + 2))
+    );
+    // Without an ORDER BY, consecutive pages are not guaranteed to be disjoint;
+    // de-duplicate so a repeated item cannot crowd out another.
+    const matches = new Map<string, SearchResult>();
+    for (const result of [first, ...rest].flatMap((page) => page.results)) {
+      matches.set(`${result.type}:${result.id}`, result);
+    }
+    const newest = [...matches.values()]
+      .sort((a, b) => String(b.updated_at ?? '').localeCompare(String(a.updated_at ?? '')))
+      .slice(0, limit);
 
     // Use the search response data as-is — callers fetch full details via
     // get_page/get_book/get_chapter if needed. URL enhancement resolves a book
     // slug per item, but getBookSlug bulk-warms its cache once, so this is +1
     // request, not the per-item N+1 it would otherwise be.
     const enhancedResults = await Promise.all(
-      results.map(async (result: SearchResult) => {
+      newest.map(async (result: SearchResult) => {
         const url = await this.generateContentUrl(result);
         const preview = result.preview_content?.content;
         const out: any = { ...result, url };
@@ -1232,18 +1273,23 @@ export class BookStackClient {
       })
     );
 
-    // `/search` orders by relevance, not recency, so sort newest-first here.
-    enhancedResults.sort((a, b) =>
-      String(b.updated_at ?? '').localeCompare(String(a.updated_at ?? '')));
-
-    return {
+    const out: any = {
       date_threshold: dateFilter,
       type,
-      // The true match count for the window (results is only the current page).
-      total: response.data.total ?? results.length,
+      // The true match count for the window; results holds the newest `limit`.
+      total,
       returned: enhancedResults.length,
       results: enhancedResults
     };
+    if (matches.size < total) {
+      // Not every match was read (more than RECENT_CHANGES_MAX_PAGES pages, or
+      // pages overlapped), so the results are the newest of those read, not
+      // necessarily the newest in the window. Say so rather than imply otherwise.
+      out.complete = false;
+      out.scanned = matches.size;
+      out.note = 'Not every match could be read, so these may not be the newest. Use a smaller days value.';
+    }
+    return out;
   }
 
   // Shelves (Book Collections) Management

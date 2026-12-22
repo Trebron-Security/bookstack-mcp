@@ -40,9 +40,11 @@ These 24 tools are registered in read-only mode. BookStack permissions can still
 | `find_users` | Resolve partial name/email/slug to a user slug; requires administrative access |
 | `get_recycle_bin` | List deletions; requires administrative access |
 | `export_page` / `export_book` / `export_chapter` | Export by `id` and `format` |
-| `get_recent_changes` | Recently updated content; `type`, `days`, `limit` |
+| `get_recent_changes` | Recently updated content, newest first; `type`, `days`, `limit` |
 
-Most list tools default to `offset: 0`, `count: 50`, with count capped at 500 where specified by the schema. `get_recent_changes` defaults to 30 days and 20 results, with a maximum limit of 100. `sort` and `filter` use the underlying BookStack API syntax; check your instance's `/api/docs` for supported fields.
+Most list tools default to `offset: 0`, `count: 50`, with count capped at 500 where specified by the schema. `sort` and `filter` use the underlying BookStack API syntax; check your instance's `/api/docs` for supported fields.
+
+`get_recent_changes` takes whole numbers: `days` from 1 to 3650 (default 30) and `limit` from 1 to 100 (default 20). It returns the `limit` most recently updated items, newest first, from everything updated on or after `date_threshold` (the UTC date `days` ago), plus `total`, the number of matches in that window. To find the newest it reads up to 1,000 matches. If the window holds more, the response adds `complete: false` and `scanned`, and the items may not be the newest; use a smaller `days`.
 
 ## Write tools
 
