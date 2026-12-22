@@ -6,7 +6,19 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { BookStackClient, resolveBookScope } from './bookstack-client.js';
 
-interface Item { type: string; id: number; name: string; slug: string; book_id?: number }
+interface Item {
+  type: string;
+  id: number;
+  name: string;
+  slug: string;
+  book_id?: number;
+  // Fields BookStack adds to each result, which these stand-ins leave out unless a test sets them.
+  updated_at?: string;
+  url?: string;
+  tags?: { name: string; value: string }[];
+  book?: { id: number; name: string; slug: string };
+  preview_html?: { name: string; content: string };
+}
 
 /** `n` search results in rank order; `bookOf(rank)` places each one in a book. */
 function ranked(n: number, bookOf: (rank: number) => number, typeOf: (rank: number) => string = () => 'page'): Item[] {
@@ -42,14 +54,25 @@ function perTypeWindow(items: Item[], offset: number, count: number): number[] {
  * {type:...} term narrows them), validated and paged like /api/search, with an exact total.
  * bookSearchStatus makes it answer with that status instead. Every call to that path is
  * recorded in bookRequests, whichever way it answers.
+ *
+ * beforeSearch runs before each /api/search request is answered, numbered from 1, so a test
+ * can change the ranking between requests.
  */
-async function mockSearch(items: Item[], options: { ignorePage?: boolean; perType?: boolean; bookSearch?: boolean; bookSearchStatus?: number } = {}) {
+async function mockSearch(items: Item[], options: {
+  ignorePage?: boolean;
+  perType?: boolean;
+  bookSearch?: boolean;
+  bookSearchStatus?: number;
+  beforeSearch?: (request: number) => void;
+} = {}) {
   const requests: URLSearchParams[] = [];
   const bookRequests: { book: number; params: URLSearchParams }[] = [];
   const refused: string[] = [];
+  const bookLookups: string[] = [];
   const server = createServer((req, res) => {
     const url = new URL(req.url!, 'http://bookstack.test');
     res.setHeader('Content-Type', 'application/json');
+    if (url.pathname.startsWith('/api/books')) bookLookups.push(url.pathname);
     if (url.pathname === '/api/books') {
       res.end(JSON.stringify({ data: [{ id: 5, slug: 'five' }, { id: 1, slug: 'one' }], total: 2 }));
       return;
@@ -65,7 +88,10 @@ async function mockSearch(items: Item[], options: { ignorePage?: boolean; perTyp
       return;
     }
     const params = url.searchParams;
-    if (!bookRoute) requests.push(params);
+    if (!bookRoute) {
+      requests.push(params);
+      options.beforeSearch?.(requests.length);
+    }
     const query = params.get('query') ?? '';
     const count = params.get('count');
     const page = params.get('page');
@@ -105,7 +131,7 @@ async function mockSearch(items: Item[], options: { ignorePage?: boolean; perTyp
   const baseUrl = `http://127.0.0.1:${(server.address() as any).port}`;
   const client = new BookStackClient({ baseUrl, tokenId: 't', tokenSecret: 't', privateSlugCache: true });
   const pages = (since = 0) => requests.slice(since).map(p => ({ count: p.get('count'), page: p.get('page') ?? '1' }));
-  return { server, client, requests, bookRequests, refused, pages, baseUrl };
+  return { server, client, requests, bookRequests, refused, pages, baseUrl, bookLookups };
 }
 
 const close = (server: Server) => new Promise<void>(resolve => server.close(() => resolve()));
@@ -119,7 +145,11 @@ test('a book filter reads BookStack search 100 results at a time and stops once 
     assert.deepEqual(ids(out), Array.from({ length: 15 }, (_, i) => i * 10 + 1));
     assert.ok(out.results.every((r: any) => r.book_id === 5));
     assert.deepEqual(out.book_filter, { book_id: 5, scanned: 200 });
-    assert.equal(out.total, 15);
+    // BookStack's total counts matches across the wiki, and the scan stopped before the
+    // end, so the number of matches in the book is not known and no total is given.
+    assert.equal('total' in out, false);
+    assert.equal(out.returned, 15);
+    assert.equal(out.next_offset, 15);
     assert.deepEqual(pages(), [{ count: '100', page: '1' }, { count: '100', page: '2' }]);
     assert.ok(requests.every(p => p.get('query') === '{type:page} vpn'));
     assert.match(out.results[0].url, /\/books\/five\/page\/result-0$/);
@@ -130,6 +160,7 @@ test('a book filter reads BookStack search 100 results at a time and stops once 
     const since = requests.length;
     const later = await client.searchPages('vpn', { bookId: 5, count: 5, offset: 10 });
     assert.deepEqual(ids(later), [101, 111, 121, 131, 141]);
+    assert.equal(later.next_offset, 15);
     assert.deepEqual(pages(since), [{ count: '100', page: '1' }, { count: '100', page: '2' }]);
     assert.deepEqual(refused, []);
   } finally {
@@ -147,6 +178,9 @@ test('a book filter reports when it stopped at the scan limit, and not when the 
     assert.equal(out.book_filter.truncated, true);
     assert.match(out.book_filter.note, /only 500 of its highest-ranked matches across the wiki/);
     assert.match(out.book_filter.note, /before v26\.09/);
+    // Paging on would check the same 500 results, so there is no next offset.
+    assert.equal(out.next_offset, null);
+    assert.equal('total' in out, false);
     assert.deepEqual(deep.pages(), ['1', '2', '3', '4', '5'].map(page => ({ count: '100', page })));
     assert.deepEqual(deep.refused, []);
     // The book search route was tried first; its 404 is what sent the search to the scan.
@@ -160,7 +194,14 @@ test('a book filter reports when it stopped at the scan limit, and not when the 
     const out = await shallow.client.searchPages('vpn', { bookId: 5 });
     assert.deepEqual(ids(out), [4, 150]);
     assert.deepEqual(out.book_filter, { book_id: 5, scanned: 150 });
+    // Every wiki-wide match was checked, so the count in the book is known.
+    assert.equal(out.total, 2);
+    assert.equal(out.next_offset, null);
     assert.equal(shallow.requests.length, 2);
+    const first = await shallow.client.searchPages('vpn', { bookId: 5, count: 1 });
+    assert.deepEqual([ids(first), first.total, first.returned, first.next_offset], [[4], undefined, 1, 1]);
+    const second = await shallow.client.searchPages('vpn', { bookId: 5, count: 1, offset: 1 });
+    assert.deepEqual([ids(second), second.total, second.next_offset], [[150], 2, null]);
     assert.deepEqual(shallow.refused, []);
   } finally {
     await close(shallow.server);
@@ -325,6 +366,8 @@ test('search counts and offsets map onto BookStack pages of at most 100', async 
     let { out, pages: sent } = await window({});
     assert.deepEqual(ids(out), range(0, 20));
     assert.deepEqual(sent, [{ count: '20', page: '1' }]);
+    // total is BookStack's count of all matches, not the number returned.
+    assert.deepEqual([out.total, out.returned, out.next_offset], [1200, 20, 20]);
 
     // An offset on a page boundary is one request for that page.
     ({ out, pages: sent } = await window({ count: 10, offset: 20 }));
@@ -338,6 +381,7 @@ test('search counts and offsets map onto BookStack pages of at most 100', async 
     ({ out, pages: sent } = await window({ count: 10, offset: 95 }));
     assert.deepEqual(ids(out), range(95, 10));
     assert.deepEqual(sent, [{ count: '100', page: '1' }, { count: '100', page: '2' }]);
+    assert.deepEqual([out.total, out.returned, out.next_offset], [1200, 10, 105]);
 
     // More than 100 results are read as several pages instead of being refused.
     ({ out, pages: sent } = await window({ count: 250 }));
@@ -353,6 +397,9 @@ test('search counts and offsets map onto BookStack pages of at most 100', async 
     ({ out, pages: sent } = await window({ count: 100, offset: 1150 }));
     assert.deepEqual(ids(out), range(1150, 50));
     assert.deepEqual(sent, [{ count: '100', page: '12' }]);
+    assert.deepEqual([out.total, out.returned, out.next_offset], [1200, 50, null]);
+    ({ out } = await window({ count: 100, offset: 1100 }));
+    assert.deepEqual([out.returned, out.next_offset], [100, null]);
     assert.deepEqual(refused, []);
   } finally {
     await close(server);
@@ -372,6 +419,9 @@ test('a search across types on BookStack before v25.11 returns every result once
       // Paging by count reaches every result exactly once, the chapters included.
       assert.deepEqual(calls.flatMap(ids).sort((a: number, b: number) => a - b), range(0, 35), `perType ${perType}`);
       assert.deepEqual(pages(), ['1', '2', '3'].map(page => ({ count: '20', page })));
+      // BookStack's total counts every match, and next_offset continues by count either way.
+      assert.deepEqual(calls.map(out => [out.total, out.next_offset]), [[35, 20], [35, null], [35, null]], `perType ${perType}`);
+      assert.deepEqual(calls.map(out => out.returned), calls.map(out => out.results.length));
       if (perType) {
         assert.deepEqual(ids(calls[0]), [...range(0, 20), ...range(30, 5)]);
         // Advancing offset by the 25 returned would skip pages, so the response says how to go on.
@@ -390,6 +440,114 @@ test('a search across types on BookStack before v25.11 returns every result once
       await close(server);
     }
   }
+
+  // 15 pages and 10 chapters: the first page of 20 holds all 25. BookStack's total of 25 is
+  // more than the count, but no type filled its 20, so nothing follows.
+  const { server, client } = await mockSearch(ranked(25, () => 1, rank => rank < 15 ? 'page' : 'chapter'), { perType: true });
+  try {
+    const out = await client.searchContent('vpn', { count: 20 });
+    assert.deepEqual([out.total, out.returned, out.next_offset], [25, 25, null]);
+    assert.match(out.note, /up to 20 results of each type are returned\.$/);
+  } finally {
+    await close(server);
+  }
+});
+
+test('following next_offset ends without an empty window, however BookStack pages types', async () => {
+  // 45 pages outrank 25 chapters. Before v25.11 BookStack's total of 70 adds up both types,
+  // but by offset 40 only 5 pages are left, a window no type fills, so nothing follows it.
+  const items = ranked(70, () => 1, rank => rank < 45 ? 'page' : 'chapter');
+  for (const perType of [true, false]) {
+    const { server, client, refused } = await mockSearch(items, { perType });
+    try {
+      const calls: any[] = [];
+      for (let offset: number | null = 0; offset !== null; offset = calls[calls.length - 1].next_offset) {
+        calls.push(await client.searchContent('vpn', { count: 20, offset }));
+      }
+      assert.deepEqual(calls.flatMap(ids).sort((a: number, b: number) => a - b),
+        Array.from({ length: 70 }, (_, i) => i + 1), `perType ${perType}`);
+      assert.deepEqual(calls.map(out => out.next_offset), perType ? [20, 40, null] : [20, 40, 60, null]);
+      assert.deepEqual(calls.map(out => out.returned), perType ? [40, 25, 5] : [20, 20, 20, 10]);
+      assert.deepEqual(refused, []);
+    } finally {
+      await close(server);
+    }
+  }
+
+  // A window read from several BookStack pages can come back short when the ranking shifts
+  // between those requests: a result moved from page 1 to page 2 is sent twice and kept once.
+  // BookStack still has results after the last page read, so the search goes on.
+  const shifting = ranked(300, () => 1);
+  const { server, client, pages } = await mockSearch(shifting, {
+    beforeSearch: (request) => {
+      if (request === 2) [shifting[99], shifting[100]] = [shifting[100], shifting[99]];
+    },
+  });
+  try {
+    const out = await client.searchContent('vpn', { count: 150, offset: 50 });
+    assert.deepEqual(pages(), [{ count: '100', page: '1' }, { count: '100', page: '2' }]);
+    assert.deepEqual([out.total, out.returned, out.next_offset], [300, 149, 200]);
+  } finally {
+    await close(server);
+  }
+});
+
+test('search results carry BookStack\'s url and a short plain-text preview instead of preview_html', async () => {
+  const wiki = 'https://wiki.example.com';
+  const items = ranked(3, () => 5);
+  // BookStack's preview_html.content is the item's text escaped as HTML, with <strong>
+  // around each matched term; its name repeats the item's name the same way.
+  items[0] = {
+    ...items[0],
+    url: `${wiki}/books/vpn-guides/page/result-0`,
+    tags: [{ name: 'env', value: 'prod' }],
+    book: { id: 5, name: 'VPN guides', slug: 'vpn-guides' },
+    preview_html: {
+      name: 'Result 0',
+      content: '...the <strong>VPN</strong> client &amp; its &lt;config&gt;\n\n  file, &quot;as is&quot;; ' +
+        'it&#039;s net<strong>work</strong>-wide &#8212; &#x2713; &amp;lt;b&amp;gt;...',
+    },
+  };
+  // BookStack's preview of a long page whose only match is in its last sentence: with little
+  // text after the match, BookStack pads the preview before it, so the match ends it.
+  const steps = Array.from({ length: 26 }, (_, i) => `step${171 + i}`).join(' ');
+  items[1] = {
+    ...items[1],
+    url: `${wiki}/books/vpn-guides/page/result-1`,
+    preview_html: {
+      name: 'Result 1',
+      content: `...0 ${steps}. Then connect with the <strong>VPN</strong> client and test it.`,
+    },
+  };
+  // items[2] carries neither, as BookStack before v21.12 sends results.
+  const { server, client, bookLookups, baseUrl, refused } = await mockSearch(items);
+  try {
+    const two = await client.searchContent('vpn', { count: 2 });
+    // BookStack's url is used as given, so no book slug is looked up.
+    assert.deepEqual(two.results.map((r: any) => r.url), [items[0].url, items[1].url]);
+    assert.deepEqual(bookLookups, []);
+
+    const out = await client.searchContent('vpn');
+    const [first, second, third] = out.results;
+    assert.equal(first.content_preview,
+      '...the VPN client & its <config> file, "as is"; it\'s network-wide \u2014 \u2713 &lt;b&gt;...');
+    assert.ok(out.results.every((r: any) => !('preview_html' in r)));
+    assert.deepEqual(first.tags, [{ name: 'env', value: 'prod' }]);
+    assert.deepEqual(first.book, { id: 5, name: 'VPN guides', slug: 'vpn-guides' });
+    // A long preview is cut at a word to about 200 characters, and says so, keeping the
+    // matched term and the text after it.
+    assert.equal(second.content_preview,
+      `...${steps.slice(steps.indexOf('step178'))}. Then connect with the VPN client and test it.`);
+    assert.ok(second.content_preview.length <= 206);
+    // Without BookStack's url, one is built from the book's slug as before.
+    assert.equal(third.url, `${baseUrl}/books/five/page/result-2`);
+    assert.equal('content_preview' in third, false);
+    assert.deepEqual(bookLookups, ['/api/books']);
+    assert.deepEqual([out.total, out.returned, out.next_offset], [3, 3, null]);
+    assert.deepEqual(refused, []);
+  } finally {
+    await close(server);
+  }
 });
 
 test('on BookStack before v25.11, a window over several BookStack pages is taken from each type', async () => {
@@ -402,6 +560,7 @@ test('on BookStack before v25.11, a window over several BookStack pages is taken
     assert.deepEqual(ids(out), perTypeWindow(items, 105, 10));
     assert.equal(out.results.length, 20);
     assert.match(out.note, /use offset 115\./);
+    assert.deepEqual([out.total, out.returned, out.next_offset], [600, 20, 115]);
     assert.deepEqual(old.pages(), [{ count: '100', page: '2' }]);
 
     let since = old.requests.length;
@@ -518,6 +677,17 @@ test('search tools take book_id, validate paging and report the book filter over
     assert.equal(content.isError, false, content.text);
     assert.deepEqual(content.json().book_filter, { book_id: 5, scanned: 100 });
     assert.deepEqual(content.json().results.map((r: any) => r.book_id), [5, 5]);
+
+    const plain = await call('search_pages', { query: 'vpn', count: '3', offset: '3' });
+    assert.equal(plain.isError, false, plain.text);
+    const { results: _results, ...summary } = plain.json();
+    assert.deepEqual(summary, {
+      search_query: 'vpn',
+      search_url: `${baseUrl}/search?term=vpn`,
+      total: 300,
+      returned: 3,
+      next_offset: 6,
+    });
 
     const pages = await call('search_pages', { query: 'vpn {book_id:5}', count: 1 });
     assert.equal(pages.isError, false, pages.text);

@@ -93,6 +93,22 @@ For author filters, BookStack expects a **user slug** or `me`, not a numeric use
 
 List pagination and content pagination are separate. To continue a list (`get_books`, `get_pages` and the other list tools), advance `offset` by the number of returned entries until the list is exhausted. To continue a search, advance `offset` by `count`, the number you asked for, and stop when fewer than `count` results come back; if a search response has a `note`, use the `offset` it gives. On BookStack before v25.11 a search can return more than `count` results, and advancing by the number returned would skip some (see [Search paging before BookStack v25.11](#search-paging-before-bookstack-v2511)). A search/list response is a preview, not the complete page body.
 
+### Search results
+
+Both search tools put a summary ahead of the results, for example (shortened):
+
+```json
+{"search_query": "vpn", "search_url": "https://wiki.example.com/search?term=vpn", "total": 57, "returned": 10, "next_offset": 10, "results": [{"id": 42, "name": "VPN setup", "slug": "vpn-setup", "book_id": 12, "url": "https://wiki.example.com/books/network/page/vpn-setup", "type": "page", "tags": [], "book": {"id": 12, "name": "Network", "slug": "network"}, "content_preview": "...install the VPN client, then import the profile from the..."}]}
+```
+
+- `total` is BookStack's count of the query's matches, not the number returned; `returned` is the number of results in this response. When a book filter is applied by checking the whole wiki's results ([Search within a book](#search-within-a-book)), BookStack's count covers the whole wiki, so `total` is given only once every match has been checked, as the number found in the book.
+- To continue a search, pass `next_offset` as `offset`. It is `null` when no more results follow, and when a book filter stopped at its 500-result limit (`truncated`), since paging on would check the same results.
+- Each result keeps the fields BookStack sends, such as `id`, `name`, `slug`, `type`, `book_id`, `chapter_id`, `created_at`, `updated_at` and `tags`, and from BookStack v24.12 the parent `book` and, for a page in a chapter, `chapter` (`id`, `name`, `slug`).
+- `url` is the link BookStack gives the result, so it follows BookStack's own `APP_URL` setting. BookStack before v21.12 sends none; then one is built from `BOOKSTACK_BASE_URL`, as other tools build theirs, so search links differ from theirs only where `BOOKSTACK_BASE_URL` is not BookStack's `APP_URL`.
+- `content_preview` is BookStack's search preview as plain text: about 260 characters of the item's text around the matched terms, with the highlighting removed, references such as `&amp;` decoded and whitespace collapsed, then cut at words to about 200 characters, with `...` marking each cut. The cut keeps the first matched term and up to 32 characters after it, so when BookStack's preview ends near that term, the text kept ends there and starts with `...`. A result with no text, such as a book without a description, has none, and neither does any result from BookStack before v21.12. BookStack's `preview_html` is not passed on; its name part repeats `name`.
+
+`get_recent_changes` shapes its results the same way. Its search has no terms, so there each `content_preview` is the start of the item's text.
+
 ### Search within a book
 
 Pass `book_id` to `search_pages` for pages, or to `search_content` for pages and chapters. A `{book_id:12}` term in the query does the same:
@@ -120,8 +136,9 @@ BookStack returns at most 100 search results per request and pages them with a p
 
 #### Search paging before BookStack v25.11
 
-BookStack before v25.11 searches each content type separately, pages each type's results on its own, and merges the pages. On those versions, a search that can match more than one type, such as `search_content` without `type`, returns up to `count` results **of each type** for the same `count` and `offset`, ranked within the response. When a response holds more than `count` results, a `note` ahead of the results says so and gives the next `offset`. Continue with `offset` plus `count`, not plus the number of results returned, or results are skipped.
+BookStack before v25.11 searches each content type separately, pages each type's results on its own, and merges the pages. On those versions, a search that can match more than one type, such as `search_content` without `type`, returns up to `count` results **of each type** for the same `count` and `offset`, ranked within the response. When a response holds more than `count` results, a `note` ahead of the results says so and, if more follow, gives the next `offset`. Continue with `offset` plus `count`, which is what `next_offset` gives, not plus the number of results returned, or results are skipped.
 
+- `total` adds up the matches of every type, so it can be more than the results left to page through. `next_offset` is set only while some type filled its `count`, and is `null` once none did. When a type's last results fill its `count` exactly, the window `next_offset` points to can hold none.
 - `search_pages`, and `search_content` with a `type`, search one type and page the same way on every version.
 - The server tells the two ways apart from BookStack's responses. On any version, a window that starts after BookStack's first 100 results, is not a single BookStack page and holds more than one type can take one extra one-result request to tell.
 - A book filter on these versions checks at most 500 results: the highest-ranked pages and chapters taken from each type's results.
