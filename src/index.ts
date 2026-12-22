@@ -11,7 +11,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { BookStackClient, BookStackConfig, MAX_ATTACHMENT_CONTENT_BYTES, MAX_TAG_LENGTH, SEARCH_QUERY_MAX_LENGTH } from "./bookstack-client.js";
+import { BookStackClient, BookStackConfig, MAX_ATTACHMENT_CONTENT_BYTES, MAX_TAG_LENGTH, RECENT_CHANGES_MAX_DAYS, RECENT_CHANGES_MAX_LIMIT, SEARCH_QUERY_MAX_LENGTH } from "./bookstack-client.js";
 import { registerPrompts } from "./prompts.js";
 import {
   loadOAuthConfig,
@@ -472,11 +472,11 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
   readTool(
     "get_recent_changes",
     {
-      description: "List content updated in the last N days.",
+      description: "List content updated in the last N days, newest first.",
       inputSchema: {
         type: z.enum(["all", "page", "book", "chapter"]).default("all"),
-        limit: z.coerce.number().max(100).default(20),
-        days: z.coerce.number().default(30)
+        limit: z.coerce.number().int().min(1).max(RECENT_CHANGES_MAX_LIMIT).default(20),
+        days: z.coerce.number().int().min(1).max(RECENT_CHANGES_MAX_DAYS).default(30)
       }
     },
     async (args) => {

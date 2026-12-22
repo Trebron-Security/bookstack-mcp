@@ -503,6 +503,21 @@ function sliceContent(content: string, options?: { offset?: number; limit?: numb
 
 const MAX_EDITS = 50;
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+/** get_recent_changes bounds, shared by the tool schema and the client. */
+export const RECENT_CHANGES_MAX_LIMIT = 100;
+export const RECENT_CHANGES_MAX_DAYS = 3650;
+// The listing endpoint get_recent_changes reads for each content type. `all`
+// covers the same four types an unfiltered BookStack search does; shelves keep
+// search's `bookshelf` type name so URLs and callers see the same value.
+const RECENT_CHANGES_SOURCES = {
+  page: '/pages',
+  chapter: '/chapters',
+  book: '/books',
+  bookshelf: '/shelves',
+} as const;
+type RecentChangesType = keyof typeof RECENT_CHANGES_SOURCES;
+
 export interface PageEdit {
   old_text: string;
   new_text: string;
@@ -1973,61 +1988,74 @@ export class BookStackClient {
     limit?: number;
     days?: number;
   }): Promise<any> {
-    const limit = Math.min(options?.limit || 20, 100);
-    const days = options?.days || 30;
+    const limit = options?.limit ?? 20;
+    const days = options?.days ?? 30;
     const type = options?.type || 'all';
-    
-    // Calculate date threshold
-    const dateThreshold = new Date();
-    dateThreshold.setDate(dateThreshold.getDate() - days);
-    const dateFilter = dateThreshold.toISOString().split('T')[0]; // YYYY-MM-DD format
-    
-    // Build search query for recent changes. BookStack's search syntax uses
-    // `{updated_after:YYYY-MM-DD}` — NOT `{updated_at:>=...}` (that token does
-    // not exist, and BookStack silently ignores unknown `{...}` filters and
-    // returns the entire wiki). `/search` also does not honor a `sort` query
-    // param (sorting is `{sort_by:...}` in the query), so we sort client-side.
-    let searchQuery = `{updated_after:${dateFilter}}`;
-    if (type !== 'all') {
-      searchQuery = `{type:${type}} ${searchQuery}`;
+    // The tool schema enforces these too. Checked here as well because an
+    // out-of-range `days` makes the Date below invalid (toISOString throws) or
+    // yields a year BookStack cannot parse, and a bad `limit` would slice wrongly.
+    if (!Number.isInteger(limit) || limit < 1 || limit > RECENT_CHANGES_MAX_LIMIT) {
+      throw new PublicError(`limit must be a whole number from 1 to ${RECENT_CHANGES_MAX_LIMIT}.`);
+    }
+    if (!Number.isInteger(days) || days < 1 || days > RECENT_CHANGES_MAX_DAYS) {
+      throw new PublicError(`days must be a whole number from 1 to ${RECENT_CHANGES_MAX_DAYS}.`);
     }
 
-    const params = {
-      query: searchQuery,
-      count: limit
-    };
+    // Threshold as a UTC calendar date (YYYY-MM-DD), computed entirely in UTC so
+    // it does not shift a day with the MCP server's local timezone.
+    const dateFilter = new Date(Date.now() - days * DAY_MS).toISOString().slice(0, 10);
 
-    const response = await this.client.get('/search', { params });
-    const results = response.data.data || response.data;
+    // Use each type's listing endpoint, not `/search`: a filter-only search has
+    // no ORDER BY, so finding the newest meant reading the whole window (many
+    // count=100 pages against the shared token's rate limit). Listing endpoints
+    // sort and filter in the database, and `filter[updated_at:gte]` is the same
+    // `updated_at >= date` test as `{updated_after:}`. Each type's first `limit`
+    // rows are exactly its newest, so the newest `limit` overall are among them:
+    // one request per type, four for `all`, whatever the window holds. BookStack
+    // ignores unknown filter fields (returning everything); all four endpoints
+    // list `updated_at`. As with search, draft pages are visible only to the
+    // API user who owns them.
+    const types: RecentChangesType[] = type === 'all'
+      ? ['page', 'chapter', 'book', 'bookshelf']
+      : [type];
+    const lists = await Promise.all(types.map(async (entityType) => {
+      const response = await this.client.get(RECENT_CHANGES_SOURCES[entityType], {
+        params: { count: limit, sort: '-updated_at', 'filter[updated_at:gte]': dateFilter }
+      });
+      const data = response.data;
+      const items: any[] = Array.isArray(data?.data) ? data.data : [];
+      return {
+        entityType,
+        total: typeof data?.total === 'number' ? data.total : items.length,
+        // Listing rows carry no content, but strip defensively so a full body
+        // can never land in this compact list (use get_page for content).
+        items: items.map(({ html: _h, markdown: _m, text: _t, raw_html: _r, ...meta }) =>
+          ({ ...meta, type: entityType }) as SearchResult)
+      };
+    }));
+    const newest = lists
+      .flatMap((list) => list.items)
+      .sort((a, b) => String(b.updated_at ?? '').localeCompare(String(a.updated_at ?? '')))
+      .slice(0, limit);
 
-    // Use the search response data as-is — callers fetch full details via
-    // get_page/get_book/get_chapter if needed. URL enhancement resolves a book
-    // slug per item, but getBookSlug bulk-warms its cache once, so this is +1
-    // request, not the per-item N+1 it would otherwise be.
-    const enhancedResults = await Promise.all(
-      results.map(async (result: SearchResult) => {
-        const url = await this.generateContentUrl(result);
-        const preview = result.preview_content?.content;
-        const out: any = { ...result, url };
-        if (preview) {
-          out.content_preview = preview.length > 200 ? `${preview.substring(0, 200)}...` : preview;
-        }
-        return out;
-      })
+    // URL enhancement resolves a book slug per page/chapter, but getBookSlug
+    // bulk-warms its shared cache once, so this is +1 request at most, not N+1.
+    const results = await Promise.all(
+      newest.map(async (item) => ({ ...item, url: await this.generateContentUrl(item) }))
     );
 
-    // `/search` orders by relevance, not recency, so sort newest-first here.
-    enhancedResults.sort((a, b) =>
-      String(b.updated_at ?? '').localeCompare(String(a.updated_at ?? '')));
-
-    return {
+    const out: any = {
       date_threshold: dateFilter,
       type,
-      // The true match count for the window (results is only the current page).
-      total: response.data.total ?? results.length,
-      returned: enhancedResults.length,
-      results: enhancedResults
+      // The match count for the window; results holds the newest `limit`.
+      total: lists.reduce((sum, list) => sum + list.total, 0),
+      returned: results.length,
+      results
     };
+    if (type === 'all') {
+      out.totals = Object.fromEntries(lists.map((list) => [list.entityType, list.total]));
+    }
+    return out;
   }
 
   // Shelves (Book Collections) Management

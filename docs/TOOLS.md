@@ -40,9 +40,11 @@ These 24 tools are registered in read-only mode. BookStack permissions can still
 | `find_users` | Resolve partial name/email/slug to a user slug; requires administrative access |
 | `get_recycle_bin` | List deletions; requires administrative access |
 | `export_page` / `export_book` / `export_chapter` | Export by `id` and `format` |
-| `get_recent_changes` | Recently updated content; `type`, `days`, `limit` |
+| `get_recent_changes` | Recently updated content, newest first; `type`, `days`, `limit` |
 
-Most list tools default to `offset: 0`, `count: 50`, with count capped at 500 where specified by the schema. The two search tools return 20 results by default and up to 500 per call, or up to that many of each content type on BookStack before v25.11 ([details](#search-within-a-book), [older versions](#search-paging-before-bookstack-v2511)). `get_recent_changes` defaults to 30 days and 20 results, with a maximum limit of 100. `sort` and `filter` use the underlying BookStack API syntax; check your instance's `/api/docs` for supported fields.
+Most list tools default to `offset: 0`, `count: 50`, with count capped at 500 where specified by the schema. The two search tools return 20 results by default and up to 500 per call, or up to that many of each content type on BookStack before v25.11 ([details](#search-within-a-book), [older versions](#search-paging-before-bookstack-v2511)). `sort` and `filter` use the underlying BookStack API syntax; check your instance's `/api/docs` for supported fields.
+
+`get_recent_changes` takes whole numbers: `days` from 1 to 3650 (default 30) and `limit` from 1 to 100 (default 20). It returns the `limit` most recently updated items, newest first, from everything updated on or after `date_threshold` (the UTC date `days` ago), plus `total`, the number of matches in that window. With `type: "all"`, results cover pages, chapters, books and shelves (`type: "bookshelf"`), and `totals` gives the count per type. It reads BookStack's list endpoints sorted by `updated_at`, so the items are always the newest and each call costs one API request per type (four for `all`), plus the cached `/books` lookup that page and chapter URLs share with other tools. Items carry list fields and `url`, not tags or content; draft pages appear only to the API account that owns them.
 
 ## Write tools
 
