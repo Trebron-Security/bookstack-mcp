@@ -25,7 +25,7 @@ Connect an AI assistant to your [BookStack](https://www.bookstackapp.com) wiki t
 
 In BookStack, open your profile's **API Tokens** section and create a token for a dedicated user. Its role needs **Access System API** and permission to view the relevant books/pages. Copy both the **Token ID** and **Token Secret**; they are separate values.
 
-Also grant **Export Content** to read WYSIWYG pages as Markdown: BookStack stores no Markdown source for those pages, so the server uses its export endpoint as a fallback. User lookup and recycle-bin tools require additional administrative permissions; ordinary reading does not.
+Also grant **Export Content** to read WYSIWYG pages as Markdown: BookStack stores no Markdown source for those pages, so the server uses its export endpoint as a fallback. Without it, those pages are returned as HTML, marked by `content_format` and `content_note`. User lookup and recycle-bin tools require additional administrative permissions; ordinary reading does not.
 
 ### 2. Choose an installation
 

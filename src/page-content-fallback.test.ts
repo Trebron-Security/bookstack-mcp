@@ -1,0 +1,279 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { fileURLToPath } from 'node:url';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+
+// BookStack keeps no Markdown for pages written in the WYSIWYG editor, and its Markdown
+// export needs the "Export Content" permission. Without that permission get_page used to
+// return empty markdown, and create_page/update_page always echoed empty markdown for HTML
+// pages, so callers took pages that have content for empty ones.
+const RENDERED = '<h2 id="bkmrk-steps">Steps</h2>\n<p id="bkmrk-restart">Restart the service.</p>';
+const RAW = '<h2 id="bkmrk-steps">Steps</h2><p id="bkmrk-restart">Restart the service.</p>';
+const MARKDOWN = '# Steps\n\nRestart the service.';
+const EXPORTED = '# Runbook\n\n## Steps\n\nRestart the service.';
+
+type ExportMode = 'refused' | 'empty' | 'error' | 'ok';
+
+test('pages with content never come back empty in another format', async (t) => {
+  const pages: Record<number, any> = {};
+  const requests: { method: string; path: string }[] = [];
+  let exportMode: ExportMode = 'refused';
+  // Whether the API account may change a page's editor ("change editor" permission).
+  let canChangeEditor = true;
+
+  const basePage = (id: number, fields: Record<string, unknown>) => ({
+    id, book_id: 2, chapter_id: 0, slug: `page-${id}`, name: 'Runbook', priority: 1, draft: false, template: false,
+    revision_count: 3, updated_at: '2026-12-04T00:00:00.000000Z', created_at: '2026-12-01T00:00:00.000000Z',
+    tags: [{ name: 'type', value: 'runbook', order: 0 }], ...fields
+  });
+  const seed = () => {
+    pages[1] = basePage(1, { editor: 'wysiwyg', html: RENDERED, raw_html: RAW, markdown: '' });
+    pages[2] = basePage(2, { editor: 'markdown', html: '<h1>Steps</h1><p>Restart the service.</p>', raw_html: '<h1>Steps</h1><p>Restart the service.</p>', markdown: MARKDOWN });
+    pages[3] = basePage(3, { editor: 'wysiwyg', html: '', raw_html: '', markdown: '' });
+    pages[4] = basePage(4, { editor: 'wysiwyg', html: '<p id="bkmrk-a"><img src="https://example.com/diagram.png" alt=""></p>', raw_html: '<p><img src="https://example.com/diagram.png" alt=""></p>', markdown: '' });
+  };
+  seed();
+
+  // What BookStack does with a page save, closely enough for these tests: a Markdown save
+  // stores Markdown and renders it; an HTML save clears the Markdown. The editor follows
+  // the source only when the account may change editors.
+  const save = (page: any, body: any) => {
+    if (typeof body.markdown === 'string' && body.markdown !== '') {
+      page.markdown = body.markdown;
+      page.raw_html = `<p>${body.markdown}</p>`;
+      if (canChangeEditor) page.editor = 'markdown';
+    } else if (typeof body.html === 'string') {
+      page.markdown = '';
+      page.raw_html = body.html;
+      if (canChangeEditor) page.editor = 'wysiwyg';
+    }
+    page.html = page.raw_html.replace('<p>', '<p id="bkmrk-saved">');
+    if (body.name) page.name = body.name;
+    page.revision_count++;
+    return page;
+  };
+
+  const api = createServer(async (req, res) => {
+    const path = req.url!.split('?')[0];
+    requests.push({ method: req.method!, path });
+    res.setHeader('Content-Type', 'application/json');
+    const exportMatch = path.match(/^\/api\/pages\/(\d+)\/export\/(markdown|plaintext)$/);
+    if (exportMatch) {
+      if (exportMode === 'refused') {
+        res.writeHead(403).end(JSON.stringify({ error: { code: 403, message: 'You do not have permission to access the requested page.' } }));
+      } else if (exportMode === 'error') {
+        res.writeHead(500).end(JSON.stringify({ error: { code: 500, message: 'Server Error' } }));
+      } else {
+        res.setHeader('Content-Type', 'text/plain');
+        res.end(exportMode === 'empty' ? '' : exportMatch[2] === 'markdown' ? EXPORTED : 'Runbook\n\nSteps\nRestart the service.');
+      }
+      return;
+    }
+    const pageMatch = path.match(/^\/api\/pages(?:\/(\d+))?$/);
+    if (pageMatch && (req.method === 'POST' || req.method === 'PUT')) {
+      let raw = '';
+      for await (const chunk of req) raw += chunk;
+      const body = JSON.parse(raw);
+      const id = pageMatch[1] ? Number(pageMatch[1]) : 10;
+      if (!pageMatch[1]) {
+        pages[id] = basePage(id, { editor: 'wysiwyg', html: '', raw_html: '', markdown: '', revision_count: 0, tags: body.tags ?? [] });
+      }
+      res.end(JSON.stringify(save(pages[id], body)));
+      return;
+    }
+    if (pageMatch?.[1] && req.method === 'GET') {
+      res.end(JSON.stringify(pages[Number(pageMatch[1])]));
+      return;
+    }
+    res.end(JSON.stringify({ data: [{ id: 2, slug: 'book' }], total: 1 }));
+  });
+  await new Promise<void>(resolve => api.listen(0, '127.0.0.1', resolve));
+  const port = (api.address() as any).port;
+  const env = Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => typeof entry[1] === 'string'));
+  const client = new Client({ name: 'bookstack-content-fallback', version: '1' });
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: ['--import', 'tsx', fileURLToPath(new URL('./index.ts', import.meta.url))],
+    env: {
+      ...env, MCP_TRANSPORT: 'stdio', MCP_OAUTH_ENABLE: 'false',
+      BOOKSTACK_BASE_URL: `http://127.0.0.1:${port}`,
+      BOOKSTACK_TOKEN_ID: 'test', BOOKSTACK_TOKEN_SECRET: 'test', BOOKSTACK_ENABLE_WRITE: 'true'
+    },
+    stderr: 'pipe'
+  });
+  const call = async (name: string, args: Record<string, unknown>) => {
+    const result = await client.callTool({ name, arguments: args });
+    assert.notEqual(result.isError, true, JSON.stringify(result));
+    return JSON.parse((result.content as any[])[0].text);
+  };
+  const exportCalls = () => requests.filter(r => r.path.includes('/export/'));
+
+  try {
+    await client.connect(transport);
+
+    await t.test('markdown export refused: get_page returns the HTML with a note', async () => {
+      exportMode = 'refused';
+      requests.length = 0;
+      const page = await call('get_page', { id: 1 });
+      assert.deepEqual(exportCalls().map(r => r.path), ['/api/pages/1/export/markdown'], 'the export is still tried first');
+      assert.equal(page.content_format, 'html');
+      assert.equal(page.content, RENDERED);
+      assert.equal(page.content_total_chars, RENDERED.length);
+      assert.equal(page.content_truncated, false);
+      assert.match(page.content_note, /no Markdown source/);
+      assert.match(page.content_note, /refused/);
+      assert.match(page.content_note, /Export Content permission/);
+      for (const field of ['html', 'markdown', 'raw_html', 'text']) assert.equal(field in page, false, field);
+
+      // Paging works on the HTML that is returned.
+      const first = await call('get_page', { id: 1, limit: 10 });
+      assert.equal(first.content_format, 'html');
+      assert.equal(first.content, RENDERED.slice(0, 10));
+      const rest = await call('get_page', { id: 1, offset: first.content_next_offset });
+      assert.equal(first.content + rest.content, RENDERED);
+    });
+
+    await t.test('markdown export empty or failing: the HTML is returned, and the note says why', async () => {
+      exportMode = 'empty';
+      const empty = await call('get_page', { id: 1, format: 'markdown' });
+      assert.equal(empty.content_format, 'html');
+      assert.equal(empty.content, RENDERED);
+      assert.match(empty.content_note, /returned nothing/);
+      assert.doesNotMatch(empty.content_note, /permission/);
+
+      exportMode = 'error';
+      const failed = await call('get_page', { id: 1 });
+      assert.equal(failed.content_format, 'html');
+      assert.equal(failed.content, RENDERED);
+      assert.match(failed.content_note, /export failed/);
+    });
+
+    await t.test('markdown export available: HTML pages still read as Markdown', async () => {
+      exportMode = 'ok';
+      const page = await call('get_page', { id: 1 });
+      assert.equal(page.content_format, 'markdown');
+      assert.equal(page.content, EXPORTED);
+      assert.equal('content_note' in page, false);
+    });
+
+    await t.test('Markdown pages are unchanged and never call the export', async () => {
+      exportMode = 'refused';
+      requests.length = 0;
+      const page = await call('get_page', { id: 2 });
+      assert.equal(page.content_format, 'markdown');
+      assert.equal(page.content, MARKDOWN);
+      assert.equal(page.content_total_chars, MARKDOWN.length);
+      assert.equal('content_note' in page, false);
+      assert.deepEqual(exportCalls(), []);
+    });
+
+    await t.test('an empty page stays empty, without a note', async () => {
+      exportMode = 'refused';
+      const page = await call('get_page', { id: 3 });
+      assert.equal(page.content_format, 'markdown');
+      assert.equal(page.content, '');
+      assert.equal(page.content_total_chars, 0);
+      assert.equal('content_note' in page, false);
+    });
+
+    await t.test('format text on a page with no text returns its HTML', async () => {
+      exportMode = 'refused';
+      const page = await call('get_page', { id: 4, format: 'text' });
+      assert.equal(page.content_format, 'html');
+      assert.equal(page.content, pages[4].html);
+      assert.match(page.content_note, /no plain text/);
+
+      // A page with text is unchanged.
+      const text = await call('get_page', { id: 1, format: 'text' });
+      assert.equal(text.content_format, 'text');
+      assert.match(text.content, /^Steps\s+Restart the service\.$/);
+    });
+
+    await t.test('html and raw formats are never substituted', async () => {
+      exportMode = 'refused';
+      requests.length = 0;
+      const html = await call('get_page', { id: 3, format: 'html' });
+      assert.equal(html.content_format, 'html');
+      assert.equal(html.content, '');
+      const raw = await call('get_page', { id: 1, format: 'raw' });
+      assert.equal(raw.content_format, 'raw');
+      assert.equal(raw.content, RAW);
+      assert.equal('content_note' in raw, false);
+      assert.deepEqual(exportCalls(), []);
+    });
+
+    await t.test('write echoes return HTML pages as HTML and Markdown pages as Markdown', async () => {
+      seed();
+      canChangeEditor = true;
+      exportMode = 'refused';
+      requests.length = 0;
+
+      const created = await call('create_page', { name: 'Runbook', book_id: 2, html: '<p>Restart the service.</p>' });
+      assert.equal(created.content_format, 'html');
+      assert.equal(created.content, '<p id="bkmrk-saved">Restart the service.</p>');
+      assert.equal(created.content_total_chars, created.content.length);
+      assert.equal('content_note' in created, false, 'HTML is the page\'s own format, not a substitute');
+
+      const updated = await call('update_page', { id: 1, html: '<p>Check the health endpoint.</p>', changelog: 'Add check' });
+      assert.equal(updated.content_format, 'html');
+      assert.equal(updated.content, '<p id="bkmrk-saved">Check the health endpoint.</p>');
+      assert.equal(updated.revision_count, 4);
+
+      // A name-only update of an HTML page echoes its HTML too.
+      const renamed = await call('update_page', { id: 1, name: 'Renamed' });
+      assert.equal(renamed.content_format, 'html');
+      assert.equal(renamed.content, '<p id="bkmrk-saved">Check the health endpoint.</p>');
+
+      const markdown = await call('update_page', { id: 2, markdown: 'Restart twice.' });
+      assert.equal(markdown.content_format, 'markdown');
+      assert.equal(markdown.content, 'Restart twice.');
+      assert.deepEqual(exportCalls(), [], 'write echoes never call the export');
+
+      // Saved as Markdown by an account that cannot change editors: the editor stays
+      // "wysiwyg", but the source is Markdown, so that is what is echoed.
+      canChangeEditor = false;
+      const lockedMarkdown = await call('update_page', { id: 1, markdown: 'Now Markdown.' });
+      assert.equal(lockedMarkdown.editor, 'wysiwyg');
+      assert.equal(lockedMarkdown.content_format, 'markdown');
+      assert.equal(lockedMarkdown.content, 'Now Markdown.');
+
+      // Saved as HTML by such an account: the editor stays "markdown", BookStack clears the
+      // Markdown, and the HTML is echoed with a note rather than empty Markdown.
+      const lockedHtml = await call('update_page', { id: 2, html: '<p>Now HTML.</p>' });
+      assert.equal(lockedHtml.editor, 'markdown');
+      assert.equal(lockedHtml.content_format, 'html');
+      assert.equal(lockedHtml.content, '<p id="bkmrk-saved">Now HTML.</p>');
+      assert.match(lockedHtml.content_note, /no Markdown source/);
+      assert.doesNotMatch(lockedHtml.content_note, /export/);
+
+      // Short receipts are unchanged.
+      const receipt = await call('update_page', { id: 1, html: '<p>Receipt.</p>', include_content: false });
+      assert.equal('content' in receipt, false);
+      assert.equal('content_format' in receipt, false);
+      assert.equal('content_note' in receipt, false);
+      canChangeEditor = true;
+    });
+
+    await t.test('the page resource is labelled HTML when HTML is returned', async () => {
+      seed();
+      exportMode = 'refused';
+      const html = await client.readResource({ uri: 'bookstack://page/1' });
+      assert.equal(html.contents[0].mimeType, 'text/html');
+      assert.equal((html.contents[0] as any).text, RENDERED);
+      const htmlMeta = JSON.parse((html.contents[1] as any).text);
+      assert.equal(htmlMeta.content_format, 'html');
+      assert.match(htmlMeta.content_note, /Export Content/);
+
+      const markdown = await client.readResource({ uri: 'bookstack://page/2' });
+      assert.equal(markdown.contents[0].mimeType, 'text/markdown');
+      assert.equal((markdown.contents[0] as any).text, MARKDOWN);
+      assert.equal('content_note' in JSON.parse((markdown.contents[1] as any).text), false);
+    });
+  } finally {
+    await client.close();
+    await transport.close();
+    await new Promise<void>(resolve => api.close(() => resolve()));
+  }
+});

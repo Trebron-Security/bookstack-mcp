@@ -5,7 +5,7 @@ Help users find, understand, and maintain documentation within the permissions o
 ## Read and answer
 
 - Search first with `search_content` or `search_pages`; read relevant matches before answering. Cite source page names and returned URLs. If nothing relevant is found, say so without inventing wiki content.
-- Respect book/chapter context and distinguish an excerpt from a complete page. For large pages, follow `content_next_offset` until `null` when complete content is needed. Do not estimate offsets from tokens or bytes.
+- Respect book/chapter context and distinguish an excerpt from a complete page. For large pages, follow `content_next_offset` until `null` when complete content is needed. Do not estimate offsets from tokens or bytes. Check `content_format`: a WYSIWYG page comes back as HTML, with a `content_note`, when its Markdown export is unavailable.
 - Use `find_users` only when available permissions permit it. Author filters take user slugs or `me`; `me` means the effective BookStack token account.
 - Use `get_recent_changes` for recent updates. Text exports return content; PDF/ZIP exports return BookStack URLs that may require the user's browser login, not files saved on their computer.
 
@@ -14,7 +14,7 @@ Help users find, understand, and maintain documentation within the permissions o
 Writes are optional and may be unavailable. Inspect the live tool schemas and the user's requested scope before changing content.
 
 - Read the page and check its `editor`. For WYSIWYG pages use `get_page` with `format: "raw"`, then `update_page.html`. For Markdown pages use `format: "markdown"`, then `update_page.markdown`. Saving HTML clears stored Markdown. To change one passage, use `replace_in_page` with text copied exactly from that source instead of resending the page.
-- Pass `include_content: false` to `create_page` and `update_page` for a short receipt (`id`, `revision_count`, `updated_at`, `url`, `tags`) when you only need to confirm the save. Omit the option or pass `true` when you need the saved content, for example after converting formats.
+- Pass `include_content: false` to `create_page` and `update_page` for a short receipt (`id`, `revision_count`, `updated_at`, `url`, `tags`) when you only need to confirm the save. Omit the option or pass `true` when you need the saved content, for example after converting formats; it comes back in the page's own format, so check `content_format`.
 - Fetch all content chunks before replacing source. Preserve existing content outside the requested edit, and check for concurrent changes.
 - Omit `tags` to preserve them. Supplying tags replaces the entire list; include every tag to keep. `[]` removes all tags, and an empty tag value means a name-only tag.
 - Use clear headings and descriptive titles. Revision `changelog` text is optional and supported by BookStack v26.09+.

@@ -102,6 +102,14 @@ The response has `content`, `content_format`, `content_total_chars`, `content_of
 
 The default content limit is 50,000 characters, maximum 200,000. Supported formats are `markdown` (default), `html`, `text`, and `raw`. WYSIWYG pages use a Markdown export fallback when needed, requiring **Export Content** permission. `text` comes from BookStack's plain-text export, which starts with the page name; it needs the same permission, and without it the server strips tags from the rendered HTML instead.
 
+A page with content is never returned as empty. If `markdown` or `text` comes back empty but the page has HTML, the response carries the rendered HTML instead, with `content_format: "html"` and a `content_note` that says why, for example:
+
+```json
+{"id": 42, "editor": "wysiwyg", "content_format": "html", "content_note": "This page has no Markdown source (its content is stored as HTML) and BookStack refused its Markdown export, which needs the Export Content permission on the API account, so its rendered HTML is returned instead.", "content_total_chars": 1834, "content": "<h2 id=\"bkmrk-steps\">Steps</h2>..."}
+```
+
+This happens to WYSIWYG pages when the API account lacks **Export Content**, or when the export returns nothing. Granting the account **Export Content** restores Markdown reads of those pages. Always check `content_format` before treating `content` as Markdown. `content_note` appears only when a substitution was made. The `html` and `raw` formats are never substituted, and a page with no content still returns empty content in the format you asked for.
+
 ## Edit without losing source or tags
 
 Read the current page and inspect `editor` before editing. Fetch every content chunk, and check for concurrent changes before saving a replacement. Updates replace the supplied source; they are not patches or automatic merges.
@@ -119,7 +127,7 @@ For example, update a Markdown page after reading its complete source:
 {"id": 42, "markdown": "# Onboarding\n\nThe complete revised page content goes here.", "changelog": "Clarify the first-day checklist"}
 ```
 
-`create_page` and `update_page` return the saved page by default, with the same paging fields as `get_page`. Pass `include_content: false` to receive a short receipt instead: `id`, `name`, `slug`, `book_id`, `chapter_id`, `priority`, `draft`, `editor`, `revision_count`, `updated_at`, `tags`, `word_count` and `url`. This avoids echoing content you just sent. Omitting the option or passing `true` preserves the existing response, for example to confirm how BookStack stored the source.
+`create_page` and `update_page` return the saved page by default, with the same paging fields as `get_page`, in the page's own source format: `markdown` for Markdown pages and rendered `html` for HTML (WYSIWYG) pages. `content_format` says which. A Markdown page saved as HTML by an account without the change-editor permission keeps `editor: "markdown"` but has no Markdown left, so its HTML is returned with a `content_note`. Echoes never call the Markdown export. Pass `include_content: false` to receive a short receipt instead: `id`, `name`, `slug`, `book_id`, `chapter_id`, `priority`, `draft`, `editor`, `revision_count`, `updated_at`, `tags`, `word_count` and `url`. This avoids echoing content you just sent. Omitting the option or passing `true` preserves the existing response, for example to confirm how BookStack stored the source.
 
 `changelog` is optional, 1–180 characters, on both `create_page` and `update_page`. BookStack v26.09+ saves it in page history; older versions ignore it.
 
@@ -224,7 +232,7 @@ For clients that can't send file bytes in a tool call, such as Claude with its c
 | Resource template | Content |
 |---|---|
 | `bookstack://book/{id}` | Book metadata as JSON |
-| `bookstack://page/{id}` | Markdown and page metadata |
+| `bookstack://page/{id}` | Markdown and page metadata; rendered HTML (`text/html`) when a WYSIWYG page's Markdown export is unavailable |
 
 Both templates provide ID completion through search. They use the same BookStack access as tools.
 
