@@ -27,7 +27,7 @@ HTTP 429 responses can be retried up to five times. Each backoff is capped at 30
 |---|---|---|
 | `MCP_TRANSPORT` | `stdio` | Use `http` for Streamable HTTP; `sse` aliases the same transport, not the old `/sse` protocol |
 | `MCP_HTTP_HOST` | `127.0.0.1` | Bind address; published Docker image sets `0.0.0.0` |
-| `MCP_HTTP_PORT` | `8080` | Listening port; `PORT` is not used |
+| `MCP_HTTP_PORT` | `8080` | Listening port; `PORT` is not used. `0` takes a free port from the OS and the startup log line reports it; only useful where clients and `MCP_SERVER_URL`/`MCP_UPLOAD_BASE_URL` need not name the port in advance, such as tests |
 | `MCP_HTTP_PATH` | `/mcp` | MCP endpoint; OAuth routes remain at the origin's root paths |
 | `MCP_HTTP_ALLOWED_HOSTS` | Loopback names on a loopback bind | Allowed incoming `Host` header hostnames, comma-separated, without schemes or ports |
 | `MCP_HTTP_MAX_BODY_BYTES` | `10485760` | Maximum MCP JSON body, 10 MiB; invalid values fail startup |

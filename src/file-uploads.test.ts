@@ -1,6 +1,5 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn, ChildProcess } from 'node:child_process';
 import { createServer, Server } from 'node:http';
 import { mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -10,18 +9,19 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { startHttpServer, waitFor, type HttpServerProcess } from './test-support/http-server.js';
 
 // Black-box tests of upload slots over the real HTTP transport, against a mock
-// BookStack that parses the multipart attachment upload.
-const PORT = 8431;
-const BASE = `http://127.0.0.1:${PORT}`;
+// BookStack that parses the multipart attachment upload. The server's port is
+// assigned at startup, so overlapping runs of the suite never share one.
+let BASE: string;
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
 
 interface Received { auth: string; name: string; uploaded_to: string; fileName: string; bytes: Buffer }
 const received: Received[] = [];
 let rejectNext429 = 0;
 let api: Server;
-let server: ChildProcess;
+let server: HttpServerProcess;
 let uploadDir: string;
 
 before(async () => {
@@ -53,28 +53,22 @@ before(async () => {
   });
   await new Promise<void>(resolve => api.listen(0, '127.0.0.1', resolve));
   uploadDir = await mkdtemp(join(tmpdir(), 'bsmcp-uploads-http-'));
-  server = spawn(process.execPath, ['--import', 'tsx', join(repoRoot, 'src', 'index.ts')], {
-    cwd: repoRoot,
-    stdio: ['ignore', 'ignore', 'pipe'],
-    env: {
+  // Upload URLs name the server's own origin, so it needs its port before it starts.
+  server = await startHttpServer({
+    env: base => ({
       ...process.env,
-      MCP_TRANSPORT: 'http', MCP_HTTP_HOST: '127.0.0.1', MCP_HTTP_PORT: String(PORT), MCP_OAUTH_ENABLE: 'false',
+      MCP_OAUTH_ENABLE: 'false',
       BOOKSTACK_BASE_URL: `http://127.0.0.1:${(api.address() as any).port}`,
       BOOKSTACK_TOKEN_ID: 'server-id', BOOKSTACK_TOKEN_SECRET: 'example-server-secret', BOOKSTACK_ENABLE_WRITE: 'true',
       BOOKSTACK_ALLOW_REQUEST_CREDENTIALS: 'true',
-      MCP_UPLOAD_BASE_URL: BASE, BOOKSTACK_UPLOAD_DIR: uploadDir, BOOKSTACK_UPLOAD_MAX_BYTES: '4096'
-    }
+      MCP_UPLOAD_BASE_URL: base, BOOKSTACK_UPLOAD_DIR: uploadDir, BOOKSTACK_UPLOAD_MAX_BYTES: '4096'
+    })
   });
-  server.stderr?.resume();
-  for (let i = 0; i < 120; i++) {
-    try { if ((await fetch(`${BASE}/health`)).ok) return; } catch {}
-    await sleep(250);
-  }
-  throw new Error('server did not start');
+  BASE = server.base;
 });
 
 after(async () => {
-  server?.kill();
+  await server?.stop();
   await new Promise<void>(resolve => api.close(() => resolve()));
   await rm(uploadDir, { recursive: true, force: true });
 });
@@ -144,10 +138,9 @@ test('a staged file is attached once, with its bytes intact', async () => {
     const again = await call(client, 'create_file_attachment', { uploaded_to: 7, upload_id: slot.upload_id });
     assert.equal(again.error, true);
     assert.match(again.text, /Upload slot not found/);
-    // The slot is invalidated synchronously, but disk cleanup runs in the background.
-    for (let i = 0; i < 100 && (await readdir(uploadDir)).length; i++) {
-      await sleep(20);
-    }
+    // The slot is invalidated synchronously, but disk cleanup runs in the background,
+    // which a loaded host can delay well past any fixed sleep.
+    await waitFor(async () => (await readdir(uploadDir)).length === 0, { what: 'staged file removal' });
     assert.deepEqual(await readdir(uploadDir), []);
   } finally {
     await client.close();

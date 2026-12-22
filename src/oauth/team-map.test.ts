@@ -1,6 +1,5 @@
 import { createServer } from 'node:http';
-import { spawn } from 'node:child_process';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pathToFileURL } from 'node:url';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 
 import test, { type TestContext } from 'node:test';
@@ -9,6 +8,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadTeamMap, resolveTeam } from './team-map.js';
+import { startHttpServer } from '../test-support/http-server.js';
 
 const rows = [
   { team: 'IT', role: 'IT.Read', access: 'read' },
@@ -78,13 +78,12 @@ async function mappedServer(t: TestContext, personal = false) {
   // Serve only the test tenant's signing keys. Production still verifies the signed JWT.
   const preload = join(dir, 'keys.mjs');
   writeFileSync(preload, 'globalThis.fetch = async url => { if (String(url) !== "https://login.microsoftonline.com/' + tenantId + '/discovery/v2.0/keys") throw Error("Unexpected request"); return Response.json(' + JSON.stringify({ keys: [jwk] }) + '); };');
-  const port = personal ? 8470 : 8469;
-  const base = 'http://127.0.0.1:' + port;
-  const child = spawn(process.execPath, ['--import', 'tsx', '--import', pathToFileURL(preload).href,
-    fileURLToPath(new URL('../index.ts', import.meta.url))], {
-    stdio: 'ignore',
-    env: {
-      ...process.env, MCP_TRANSPORT: 'http', MCP_HTTP_HOST: '127.0.0.1', MCP_HTTP_PORT: String(port),
+  // The public and upload URLs name the server's own origin, so it needs its port
+  // before it starts; the helper reserves a free one rather than a fixed port.
+  const server = await startHttpServer({
+    nodeArgs: ['--import', pathToFileURL(preload).href],
+    env: base => ({
+      ...process.env,
       MCP_OAUTH_ENABLE: 'true', MCP_SERVER_URL: base, OAUTH_TENANT_ID: tenantId,
       OAUTH_SERVICE_ROLE: 'Service', OAUTH_SERVICE_APP_IDS: 'service', OAUTH_WRITE_ROLE: 'Writer',
       OAUTH_CLIENT_ID: 'app', OAUTH_CLIENT_SECRET: 'unused', REDIS_URL: '',
@@ -99,14 +98,10 @@ async function mappedServer(t: TestContext, personal = false) {
       MCP_UPLOAD_BASE_URL: base, BOOKSTACK_UPLOAD_DIR: join(dir, 'uploads'),
       BOOKSTACK_TEAM_HR_WRITE_TOKEN_ID: 'hr-writer', BOOKSTACK_TEAM_HR_WRITE_TOKEN_SECRET: 'd',
       BOOKSTACK_TEAM_HR_READ_TOKEN_ID: 'hr', BOOKSTACK_TEAM_HR_READ_TOKEN_SECRET: 'c',
-    }
+    })
   });
-  t.after(() => { child.kill(); });
-  for (const deadline = Date.now() + 60_000; ; ) {
-    try { if ((await fetch(base + '/health')).ok) break; } catch {}
-    assert.ok(Date.now() < deadline && child.exitCode === null, 'server startup failed');
-    await new Promise(resolve => setTimeout(resolve, 80));
-  }
+  t.after(() => server.stop());
+  const base = server.base;
   const sign = (roles: string[], sub = 'user', claims = {}) => new SignJWT({ scp: 'access', roles, ...claims })
     .setProtectedHeader({ alg: 'RS256', kid: 'k' }).setIssuer('https://login.microsoftonline.com/' + tenantId + '/v2.0')
     .setAudience('app').setSubject(sub).setExpirationTime('5m').sign(privateKey);

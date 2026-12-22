@@ -7,6 +7,7 @@ import { PassThrough } from 'node:stream';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { IncomingMessage } from 'node:http';
 import { UploadError, UploadStore, UploadStoreOptions, sanitizeFileName } from './upload-store.js';
+import { waitFor } from './test-support/http-server.js';
 
 const OWNER = { sessionId: 'session-a', identity: 'identity-a' };
 
@@ -191,7 +192,9 @@ test('expired slots are swept with their files, and a late upload or attach is r
     const ready = await store.create(OWNER, 'b.txt');
     await upload(store, ready.id, 'staged');
     assert.equal((await readdir(dir)).length, 1);
-    await sleep(250);
+    // The sweep runs on a timer and removes files in the background; a loaded host can
+    // delay both well past the TTL, so wait for the outcome rather than a fixed time.
+    await waitFor(async () => store.pending === 0 && (await readdir(dir)).length === 0, { what: 'the expiry sweep' });
     assert.equal(store.pending, 0);
     assert.deepEqual(await readdir(dir), []);
     await assert.rejects(upload(store, empty.id, 'late'), status(404));
@@ -228,7 +231,8 @@ test('a definite rejection keeps the slot; an uncertain outcome discards it', as
     await assert.rejects(store.finalize(lose.id, OWNER, async () => { throw uncertain; }, isRejected),
       /may or may not have created the attachment/);
     await assert.rejects(store.finalize(lose.id, OWNER, async () => 'x', isRejected), status(404));
-    await sleep(20);
+    // The discarded slot's file is removed in the background.
+    await waitFor(async () => (await readdir(dir)).length === 0, { what: 'staged file removal' });
     assert.deepEqual(await readdir(dir), []);
   });
 });

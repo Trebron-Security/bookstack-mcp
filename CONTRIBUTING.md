@@ -58,6 +58,7 @@ To test compiled code with an MCP client, configure its command as `node`, argum
 | `src/request-credentials.ts` | Opt-in request credential context |
 | `src/image-source.ts` | Image retrieval, file/host policy, size/type checks |
 | `src/util/` | Body limits, rate-limit handling, concurrency, safe errors, word counts |
+| `src/test-support/` | Test-only helpers for HTTP server processes and condition waits; excluded from the build |
 | `scripts/` | MCPB packaging, plugin consistency checks, HOL reporting and its tests |
 | `.github/workflows/` | CI, image previews, HOL Guard, protected releases |
 
@@ -65,7 +66,14 @@ To test compiled code with an MCP client, configure its command as `node`, argum
 
 The TypeScript suite covers API tool behavior, tags, raw page source, revision summaries, images, request credentials, HTTP sessions/bodies, OAuth and atomic state consumption, safe errors, rate limits, and concurrency. Python tests cover the HOL reporting contract. The suite uses mock HTTP services and store fixtures; it does not replace testing interoperability against the BookStack/client versions affected by a change.
 
-Run the checks above before submitting code, plus targeted manual testing when behavior depends on a real wiki, Redis deployment, or client UI. For a focused test during development:
+Run the checks above before submitting code, plus targeted manual testing when behavior depends on a real wiki, Redis deployment, or client UI.
+
+The suite must stay safe to run more than once at a time on one host, such as parallel worktrees or CI jobs sharing a runner:
+
+- Never bind a fixed port. Mock services listen on port `0` and read back the assigned port. Start the server as an HTTP process with `startHttpServer()` from `src/test-support/http-server.ts`: with a plain environment the server binds port `0` and reports the port it got; when it must know its own URL at startup (`MCP_SERVER_URL`, `MCP_UPLOAD_BASE_URL`), pass a function and the helper reserves a free port, retrying on another one if a different process takes it first. Readiness comes from the server's own startup line, not from polling a port that another run might own.
+- Wait for background work, such as staged-file cleanup or sweeps, with `waitFor()` and its generous deadline rather than a fixed sleep or retry count; a loaded host can delay timers and disk operations by seconds.
+
+For a focused test during development:
 
 ```bash
 node --import tsx --test src/page-raw-format.test.ts

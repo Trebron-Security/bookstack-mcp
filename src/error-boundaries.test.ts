@@ -1,12 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { startHttpServer, type HttpServerProcess } from './test-support/http-server.js';
 
 const source = fileURLToPath(new URL('./index.ts', import.meta.url));
 const env = Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => typeof entry[1] === 'string'));
@@ -14,13 +14,6 @@ const env = Object.fromEntries(Object.entries(process.env).filter((entry): entry
 const syntheticCredential = () => `SYNTHETIC_${randomUUID()}`;
 const baseEnv = { ...env, MCP_OAUTH_ENABLE: 'false', BOOKSTACK_TOKEN_ID: 'test',
   BOOKSTACK_TOKEN_SECRET: syntheticCredential(), BOOKSTACK_ENABLE_WRITE: 'true' };
-async function unusedPort(): Promise<number> {
-  const server = createServer();
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  const port = (server.address() as any).port;
-  await new Promise<void>(resolve => server.close(() => resolve()));
-  return port;
-}
 
 for (const mode of ['stdio', 'http'] as const) {
   test(`${mode} client errors retain statuses/validation but omit upstream content and credentials`, async () => {
@@ -34,7 +27,7 @@ for (const mode of ['stdio', 'http'] as const) {
     const baseUrl = `http://127.0.0.1:${(api.address() as any).port}`;
     const client = new Client({ name: 'redaction-test', version: '1' });
     let logs = '';
-    let child: ReturnType<typeof spawn> | undefined;
+    let server: HttpServerProcess | undefined;
     let stdio: StdioClientTransport | undefined;
     let http: StreamableHTTPClientTransport | undefined;
     try {
@@ -44,20 +37,11 @@ for (const mode of ['stdio', 'http'] as const) {
         stdio.stderr?.on('data', chunk => { logs += chunk.toString(); });
         await client.connect(stdio);
       } else {
-        const port = await unusedPort();
-        const host = `http://127.0.0.1:${port}`;
-        child = spawn(process.execPath, ['--import', 'tsx', source], { stdio: ['ignore', 'ignore', 'pipe'],
-          env: { ...baseEnv, MCP_TRANSPORT: 'http', BOOKSTACK_BASE_URL: baseUrl,
-            MCP_HTTP_HOST: '127.0.0.1', MCP_HTTP_PORT: String(port), BOOKSTACK_IMAGE_ALLOWED_HOSTS: '127.0.0.1' } });
-        child.stderr?.on('data', chunk => { logs += chunk.toString(); });
-        let ready = false;
-        // A deadline, not a retry count: tsx startup under arm64 emulation in the image build takes seconds
-        for (const deadline = Date.now() + 60_000; Date.now() < deadline;) {
-          try { ready = (await fetch(`${host}/health`)).ok; } catch {}
-          if (ready) break;
-          await new Promise(resolve => setTimeout(resolve, 20));
-        }
-        assert.ok(ready, 'HTTP test server starts');
+        // The server reports the port the OS gave it; startup has a 60 s deadline because
+        // tsx under arm64 emulation in the image build takes seconds.
+        server = await startHttpServer({ env: { ...baseEnv, BOOKSTACK_BASE_URL: baseUrl,
+          BOOKSTACK_IMAGE_ALLOWED_HOSTS: '127.0.0.1' } });
+        const host = server.base;
         http = new StreamableHTTPClientTransport(new URL(`${host}/mcp`));
         await client.connect(http);
         const malformed = await fetch(`${host}/mcp`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: 'SYNTHETIC_MALFORMED_BODY' });
@@ -89,9 +73,9 @@ for (const mode of ['stdio', 'http'] as const) {
       await client.close();
       await stdio?.close();
       await http?.close();
-      if (child && child.exitCode === null) {
-        const exited = new Promise(resolve => child!.once('exit', resolve));
-        child.kill('SIGTERM'); await exited;
+      if (server) {
+        await server.stop();
+        logs += server.logs();
       }
       await new Promise<void>(resolve => api.close(() => resolve()));
     }

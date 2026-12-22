@@ -1,8 +1,6 @@
 import { test, before, after, describe } from "node:test";
 import assert from "node:assert/strict";
-import { spawn, ChildProcess } from "node:child_process";
-import { fileURLToPath } from "node:url";
-import { dirname, join } from "node:path";
+import { startHttpServer, type HttpServerProcess } from "./test-support/http-server.js";
 
 // Black-box tests over the real HTTP transport. The session-termination contract in
 // MCP's Streamable HTTP spec is a status-code contract, so it can only be verified
@@ -18,14 +16,12 @@ import { dirname, join } from "node:path";
 // that answers a terminated session with 400 leaves the client with no defined
 // recovery path, and the connector stays down until a human reconnects it.
 
-const PORT = 8411;
-const BASE = `http://127.0.0.1:${PORT}`;
-const MCP = `${BASE}/mcp`;
+// The server takes a free port from the OS, so overlapping runs never share one.
+let BASE: string;
+let MCP: string;
 const UNKNOWN_SESSION = "00000000-0000-4000-8000-000000000000";
 
-const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
-
-let server: ChildProcess;
+let server: HttpServerProcess;
 
 const initializeBody = {
   jsonrpc: "2.0",
@@ -43,49 +39,24 @@ const MCP_HEADERS = {
   Accept: "application/json, text/event-stream"
 };
 
-async function waitForReady(timeoutMs = 30_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try {
-      const res = await fetch(`${BASE}/health`);
-      if (res.ok) {
-        await res.text();
-        return;
-      }
-    } catch {
-      // not listening yet
-    }
-    await new Promise((r) => setTimeout(r, 250));
-  }
-  throw new Error(`server did not become ready on ${BASE} within ${timeoutMs}ms`);
-}
-
 before(async () => {
-  server = spawn(
-    process.execPath,
-    ["--import", "tsx", join(repoRoot, "src", "index.ts")],
-    {
-      cwd: repoRoot,
-      stdio: ["ignore", "ignore", "pipe"],
-      env: {
-        ...process.env,
-        MCP_TRANSPORT: "http",
-        MCP_HTTP_HOST: "127.0.0.1",
-        MCP_HTTP_PORT: String(PORT),
-        MCP_OAUTH_ENABLE: "false",
-        MCP_HTTP_MAX_BODY_BYTES: '1024',
-        // Never contacted: no test here invokes a tool.
-        BOOKSTACK_BASE_URL: "http://127.0.0.1:9/unused",
-        BOOKSTACK_TOKEN_ID: "test",
-        BOOKSTACK_TOKEN_SECRET: "test"
-      }
+  server = await startHttpServer({
+    env: {
+      ...process.env,
+      MCP_OAUTH_ENABLE: "false",
+      MCP_HTTP_MAX_BODY_BYTES: '1024',
+      // Never contacted: no test here invokes a tool.
+      BOOKSTACK_BASE_URL: "http://127.0.0.1:9/unused",
+      BOOKSTACK_TOKEN_ID: "test",
+      BOOKSTACK_TOKEN_SECRET: "test"
     }
-  );
-  await waitForReady();
+  });
+  BASE = server.base;
+  MCP = `${BASE}/mcp`;
 });
 
-after(() => {
-  server?.kill("SIGTERM");
+after(async () => {
+  await server?.stop();
 });
 
 describe("Streamable HTTP session contract", () => {
