@@ -11,7 +11,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { BookStackClient, BookStackConfig } from "./bookstack-client.js";
+import { BookStackClient, BookStackConfig, MAX_TAG_LENGTH } from "./bookstack-client.js";
 import { registerPrompts } from "./prompts.js";
 import {
   loadOAuthConfig,
@@ -1030,7 +1030,7 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
         inputSchema: {
           type: z.enum(["page", "book", "chapter", "shelf", "bookshelf"]).describe("Item type; bookshelf (as search results name it) means shelf"),
           id: z.coerce.number().int().min(1),
-          add: z.array(tagChangeSchema).max(100).optional().describe("Tags to add. Omit value for a name-only tag. A tag with the same name and value is not added twice."),
+          add: z.array(tagChangeSchema).max(100).optional().describe(`Tags to add. Omit value for a name-only tag. A tag with the same name and value is not added twice. Names and values: at most ${MAX_TAG_LENGTH} characters, the most BookStack stores.`),
           remove: z.array(tagChangeSchema).max(100).optional().describe("Tags to remove: by name (every value) or by name and value. Applied before add, so remove a name and add it again to change its value.")
         },
         annotations: { idempotentHint: true }

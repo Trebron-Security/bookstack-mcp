@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { mergeTags } from './bookstack-client.js';
+import { mergeTags, MAX_TAG_LENGTH } from './bookstack-client.js';
 
 const tag = (name: string, value = '') => ({ name, value });
 
@@ -58,6 +58,27 @@ test('mergeTags refuses empty requests, blank names and oversized lists', () => 
   assert.throws(() => mergeTags([], { add: Array.from({ length: 101 }, (_, i) => ({ name: `t${i}` })) }), /at most 100/);
 });
 
+test('mergeTags refuses additions longer than BookStack stores, so a repeat cannot add a cut copy', () => {
+  assert.equal(MAX_TAG_LENGTH, 191);
+  const long = `https://example.com/${'a'.repeat(230)}`;
+  // BookStack keeps the first 191 characters; resending the full value used to append it again.
+  assert.throws(() => mergeTags([tag('Source', long.slice(0, 191))], { add: [{ name: 'Source', value: long }] }),
+    /add\[0\]\.value is longer than 191 characters/);
+  assert.throws(() => mergeTags([], { add: [{ name: 'ok' }, { name: 'n'.repeat(192) }] }), /add\[1\]\.name is longer than 191 characters/);
+  // Exactly 191 is kept whole, so a repeat matches the stored tag and adds nothing.
+  const fits = 'v'.repeat(191);
+  assert.deepEqual(mergeTags([], { add: [{ name: 'n'.repeat(191), value: fits }] }).tags, [tag('n'.repeat(191), fits)]);
+  assert.deepEqual(mergeTags([tag('Source', fits)], { add: [{ name: 'Source', value: fits }] }).tags, [tag('Source', fits)]);
+  // Lengths are measured after trimming, as BookStack trims before it stores.
+  assert.deepEqual(mergeTags([], { add: [{ name: 'Source', value: `  ${fits}  ` }] }).tags, [tag('Source', fits)]);
+  // MySQL counts characters, not UTF-16 units: 191 emoji fit although their .length is 382.
+  const emoji = '\u{1F600}'.repeat(191);
+  assert.deepEqual(mergeTags([], { add: [{ name: 'Mood', value: emoji }] }).tags, [tag('Mood', emoji)]);
+  assert.throws(() => mergeTags([], { add: [{ name: 'Mood', value: `${emoji}\u{1F600}` }] }), /add\[0\]\.value/);
+  // Removals are only compared, never saved, so a long name is not refused.
+  assert.deepEqual(mergeTags([tag('Keep')], { remove: [{ name: 'n'.repeat(300) }] }).notFound, [{ name: 'n'.repeat(300) }]);
+});
+
 // A mock BookStack that follows the API's update semantics: a PUT changes only the
 // fields it sends; tags replace the whole list (trimmed, blank names dropped, in
 // order); a shelf's books change only when books is sent; a page update without
@@ -98,6 +119,12 @@ function seed(): Record<string, Entity> {
     '/api/books/8': { id: 8, slug: 'busy', name: 'Busy', tags: [] },
     '/api/books/9': { id: 9, slug: 'locked', name: 'Locked', tags: stored([tag('Keep', 'me')]) },
     '/api/pages/10': { id: 10, book_id: 2, slug: 'busy-page', name: 'Busy page', markdown: 'x', revision_count: 1, tags: [] },
+    // Stores tag values in a narrower column than the current schema, cutting them short.
+    '/api/books/11': { id: 11, slug: 'narrow', name: 'Narrow', tags: [] },
+    // Items whose saves the mock holds, so a second call can arrive while one is in flight.
+    '/api/books/12': { id: 12, slug: 'held', name: 'Held', tags: stored([tag('A')]) },
+    '/api/chapters/13': { id: 13, book_id: 2, slug: 'held-chapter', name: 'Held chapter', tags: stored([tag('A')]) },
+    '/api/shelves/14': { id: 14, slug: 'held-shelf', name: 'Held shelf', books: [{ id: 2 }], tags: stored([tag('A')]) },
   };
 }
 
@@ -105,6 +132,9 @@ test('update_tags merges tags and saves only the tag list, through MCP', async (
   let entities = seed();
   const writes: { path: string; body: any; status: number }[] = [];
   const slowGets = new Set(['/api/books/8', '/api/pages/10']);
+  const heldPuts = new Set(['/api/books/12', '/api/chapters/13', '/api/shelves/14']);
+  // Called when a PUT to the path arrives, before the mock applies it.
+  const putReceived = new Map<string, () => void>();
   let rateLimitChapter7 = true;
 
   const api = createServer(async (req, res) => {
@@ -139,12 +169,17 @@ test('update_tags merges tags and saves only the tag list, through MCP', async (
       res.writeHead(429, { 'Retry-After': '0' }).end(JSON.stringify({ error: { message: 'Too Many Attempts.' } }));
       return;
     }
+    const received = putReceived.get(path);
+    putReceived.delete(path);
+    received?.();
+    if (heldPuts.has(path)) await sleep(80);
     writes.push({ path, body, status: 200 });
     for (const [key, value] of Object.entries(body)) {
       if (key === 'tags') {
+        const column = path === '/api/books/11' ? 5 : Infinity;
         entity.tags = (value as any[])
           .filter(t => String(t.name).trim())
-          .map((t, order) => ({ name: String(t.name).trim(), value: String(t.value ?? '').trim(), order }));
+          .map((t, order) => ({ name: String(t.name).trim(), value: String(t.value ?? '').trim().slice(0, column), order }));
       } else {
         entity[key] = value;
       }
@@ -294,6 +329,27 @@ test('update_tags merges tags and saves only the tag list, through MCP', async (
       await fails({ type: 'page', id: 0, add: [{ name: 'x' }] }, / at id/);
       await fails({ type: 'page', id: 1.5, add: [{ name: 'x' }] }, / at id/);
       await fails({ type: 'page', id: 1, add: Array.from({ length: 101 }, (_, i) => ({ name: `t${i}` })) }, / at add/);
+      await fails({ type: 'page', id: 1, add: [{ name: 'Source', value: 'v'.repeat(192) }] }, /add\[0\]\.value is longer than 191 characters/);
+      await fails({ type: 'book', id: 2, add: [{ name: 'n'.repeat(192) }] }, /add\[0\]\.name is longer than 191 characters/);
+    });
+
+    await t.test('a value of the longest stored length is saved whole, and a repeat adds nothing', async () => {
+      const value = `https://example.com/${'a'.repeat(171)}`;
+      assert.equal(value.length, 191);
+      const first = await ok({ type: 'chapter', id: 5, add: [{ name: 'Source', value }] });
+      assert.equal(first.changed, true);
+      const before = writes.length;
+      const repeat = await ok({ type: 'chapter', id: 5, add: [{ name: 'Source', value }] });
+      assert.equal(repeat.changed, false);
+      assert.equal(writes.length, before, 'the repeat must not save again');
+      assert.equal(plain('/api/chapters/5').filter((t: any) => t.name === 'Source').length, 1);
+    });
+
+    await t.test('tags BookStack saved differently from those sent are reported', async () => {
+      const result = await ok({ type: 'book', id: 11, add: [{ name: 'Source', value: 'abcdefgh' }] });
+      assert.equal(result.changed, true);
+      assert.deepEqual(result.after, [tag('Source', 'abcde')]);
+      assert.match(result.warning, /saved tags that differ from the ones sent/);
     });
 
     await t.test('an item read without tags is refused', async () => {
@@ -326,6 +382,21 @@ test('update_tags merges tags and saves only the tag list, through MCP', async (
         const results = await Promise.all(['A', 'B', 'C'].map(name => ok({ type, id, add: [{ name }] })));
         assert.ok(results.every(result => result.changed));
         assert.deepEqual(plain(path).map((t: any) => t.name).sort(), ['A', 'B', 'C']);
+      }
+    });
+
+    await t.test('update_tags waits for a full-list update of the same item from this server', async () => {
+      const replaceTools = { book: 'update_book', chapter: 'update_chapter', shelf: 'update_shelf' } as const;
+      for (const [type, id, path] of [['book', 12, '/api/books/12'], ['chapter', 13, '/api/chapters/13'], ['shelf', 14, '/api/shelves/14']] as const) {
+        const received = new Promise<void>(resolve => putReceived.set(path, resolve));
+        const replace = client.callTool({ name: replaceTools[type], arguments: { id, tags: [tag('A'), tag('X')] } });
+        // The full-list save is now in flight and held by the mock. Without a shared
+        // lock, update_tags would read [A] here and then save [A, Y] over [A, X].
+        await received;
+        const [replaced, result] = await Promise.all([replace, ok({ type, id, add: [{ name: 'Y' }] })]);
+        assert.notEqual(replaced.isError, true, JSON.stringify(replaced));
+        assert.deepEqual(result.before, [tag('A'), tag('X')], `${type}: update_tags read after the full-list save`);
+        assert.deepEqual(plain(path), [tag('A'), tag('X'), tag('Y')], `${type}: no tag lost`);
       }
     });
   } finally {

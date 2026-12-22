@@ -31,8 +31,10 @@ function validateUserIdFilters(query: string): void {
 // update_page, update_tags, restore_revision and delete_page share this lock, so a
 // replacement cannot read a page, let another write from this server land, and
 // then save over it.
-// update_tags also serializes its read-merge-save on books, chapters and shelves,
-// under a key that names the type. Other BookStack clients are not covered; see
+// Books, chapters and shelves have a lock each too, under a key that names the
+// type: update_book, update_chapter, update_shelf and update_tags share it, so a
+// tag merge cannot read the tags, let a full-list save from this server land, and
+// then save over it. Other BookStack clients are not covered; see
 // BookStackClient.replaceInPage.
 const SAVE_429_ATTEMPTS = 3;
 
@@ -84,6 +86,16 @@ const TAGGABLE_PATHS = { page: 'pages', book: 'books', chapter: 'chapters', shel
 export type TaggableType = keyof typeof TAGGABLE_PATHS;
 const MAX_TAG_CHANGES = 100;
 
+/**
+ * The longest tag name or value BookStack keeps whole. Its tags table uses string
+ * columns, which its migrations create as VARCHAR(191) (Schema::defaultStringLength),
+ * and its MySQL connection is not in strict mode, so a longer string is cut short
+ * without an error. An addition that long would be saved shortened and then never
+ * match the stored tag, so every repeat of the call would add it again. MySQL counts
+ * utf8mb4 characters, so lengths here count code points, not UTF-16 units.
+ */
+export const MAX_TAG_LENGTH = 191;
+
 export interface TagChanges {
   /** Tags to append unless the same name and value is already present. A missing value is a name-only tag. */
   add?: Array<{ name: string; value?: string }>;
@@ -99,7 +111,9 @@ interface NormalizedTagChanges {
 /**
  * Trims names and values as BookStack's TagRepo does when it saves them, so a
  * comparison with stored tags sees what BookStack would store. Refuses an empty
- * request and blank names, which BookStack would silently drop.
+ * request and blank names, which BookStack would silently drop, and additions
+ * longer than MAX_TAG_LENGTH, which it would silently cut short. Removals are not
+ * length-checked: they are only compared with stored tags, never saved.
  */
 function normalizeTagChanges(changes: TagChanges): NormalizedTagChanges {
   const add = changes.add ?? [];
@@ -124,8 +138,15 @@ function normalizeTagChanges(changes: TagChanges): NormalizedTagChanges {
   };
   return {
     add: add.map((tag, i) => {
-      const { name, value } = clean(tag, 'add', i);
-      return { name, value: value ?? '' };
+      const { name, value = '' } = clean(tag, 'add', i);
+      for (const [field, text] of [['name', name], ['value', value]]) {
+        if ([...text].length > MAX_TAG_LENGTH) {
+          throw new PublicError(
+            `add[${i}].${field} is longer than ${MAX_TAG_LENGTH} characters, the most BookStack stores; it would be saved cut short.`
+          );
+        }
+      }
+      return { name, value };
     }),
     remove: remove.map((tag, i) => {
       const { name, value } = clean(tag, 'remove', i);
@@ -145,6 +166,13 @@ function plainTags(tags: unknown): Tag[] | null {
 
 function sameTags(a: Tag[], b: Tag[]): boolean {
   return a.length === b.length && a.every((tag, i) => tag.name === b[i].name && tag.value === b[i].value);
+}
+
+/** The same name/value pairs, in any order. */
+function sameTagSet(a: Tag[], b: Tag[]): boolean {
+  const keys = (tags: Tag[]) => tags.map(tag => JSON.stringify([tag.name, tag.value])).sort();
+  const [left, right] = [keys(a), keys(b)];
+  return left.length === right.length && left.every((key, i) => key === right[i]);
 }
 
 /**
@@ -996,7 +1024,7 @@ export class BookStackClient {
     if (!this.enableWrite) {
       throw new PublicError('Write operations are disabled. Set BOOKSTACK_ENABLE_WRITE=true to enable.');
     }
-    const response = await this.client.put(`/books/${id}`, data);
+    const response = await withEditLock(this.itemLockKey('book', id), () => this.client.put(`/books/${id}`, data));
     return this.enhanceBookResponse(response.data);
   }
 
@@ -1011,7 +1039,7 @@ export class BookStackClient {
     if (!this.enableWrite) {
       throw new PublicError('Write operations are disabled. Set BOOKSTACK_ENABLE_WRITE=true to enable.');
     }
-    const response = await this.client.put(`/chapters/${id}`, data);
+    const response = await withEditLock(this.itemLockKey('chapter', id), () => this.client.put(`/chapters/${id}`, data));
     return await this.enhanceChapterResponse(response.data);
   }
 
@@ -1117,6 +1145,14 @@ export class BookStackClient {
   }
 
   /**
+   * The edit lock key for a taggable item: the page lock for pages, otherwise a key
+   * that names the type, shared by its update tool and update_tags.
+   */
+  private itemLockKey(type: TaggableType, id: number): string {
+    return type === 'page' ? this.pageLockKey(id) : `${this.baseUrl}#${type}:${id}`;
+  }
+
+  /**
    * Add and remove tags on a page, book, chapter or shelf without the caller
    * resending the whole list: reads the current tags, merges the change with
    * mergeTags, and saves only the tags. Nothing is saved when the merge leaves the
@@ -1128,10 +1164,15 @@ export class BookStackClient {
    * content unless html or markdown is sent. BookshelfRepo::update reassigns a
    * shelf's books only when the request has books.
    *
-   * The read and save run under the same per-item lock as other writes from this
-   * process (for pages, the page edit lock), so parallel calls cannot lose each
-   * other's tags. Another BookStack client can still save between the read and the
-   * save. A 429 on the save re-reads and re-merges rather than resending the list.
+   * The read and save run under the item's edit lock: for pages the page edit lock
+   * every page write from this process takes, otherwise the lock update_book,
+   * update_chapter or update_shelf takes. So neither another update_tags call nor
+   * a full-list save from this process can land between the read and the save.
+   * Another BookStack client still can. A 429 on the save re-reads and re-merges
+   * rather than resending the list.
+   *
+   * If the save response lists tags that differ from the ones sent (BookStack cut
+   * or changed a value on save), the result carries a warning.
    */
   async updateTags(type: TaggableType, id: number, changes: TagChanges): Promise<any> {
     if (!this.enableWrite) {
@@ -1143,8 +1184,7 @@ export class BookStackClient {
     if (!Number.isInteger(id) || id < 1) throw new PublicError('id must be a positive integer.');
     // Validate before any request, so a bad change never reaches BookStack.
     normalizeTagChanges(changes);
-    const lockKey = type === 'page' ? this.pageLockKey(id) : `${this.baseUrl}#${type}:${id}`;
-    return await withEditLock(lockKey, () => retryReadModifyWrite('update_tags', type,
+    return await withEditLock(this.itemLockKey(type, id), () => retryReadModifyWrite('update_tags', type,
       () => this.updateTagsOnce(type, id, changes)));
   }
 
@@ -1169,22 +1209,30 @@ export class BookStackClient {
         throw error;
       }
     }
+    const savedTags = changed ? plainTags(saved?.tags) : null;
     const result: Record<string, unknown> = {
       type,
       id: item.id ?? id,
       name: item.name,
       changed,
       before,
-      after: changed ? plainTags(saved?.tags) ?? tags : before,
+      after: changed ? savedTags ?? tags : before,
     };
     if (notFound.length > 0) result.not_found = notFound;
+    const warnings: string[] = [];
+    // The response lists the tags as saved. Order is not compared: only a changed
+    // name or value matters, such as one cut short by a narrower column.
+    if (savedTags && !sameTagSet(savedTags, tags)) {
+      warnings.push('BookStack saved tags that differ from the ones sent; see after.');
+    }
     // A tags-only page update increments revision_count once. A larger jump means
     // another save landed between the read and this one, possibly with other tags.
     if (changed && type === 'page' && typeof item.revision_count === 'number' &&
         typeof saved?.revision_count === 'number' && saved.revision_count > item.revision_count + 1) {
-      result.warning = `revision_count moved from ${item.revision_count} to ${saved.revision_count}; ` +
-        'another edit may have been saved concurrently. Check the page tags.';
+      warnings.push(`revision_count moved from ${item.revision_count} to ${saved.revision_count}; ` +
+        'another edit may have been saved concurrently. Check the page tags.');
     }
+    if (warnings.length > 0) result.warning = warnings.join(' ');
     const target = { ...item, ...saved };
     result.url = type === 'page' ? await this.generatePageUrl(target)
       : type === 'chapter' ? await this.generateChapterUrl(target)
@@ -1479,7 +1527,7 @@ export class BookStackClient {
     if (!this.enableWrite) {
       throw new PublicError('Write operations are disabled. Set BOOKSTACK_ENABLE_WRITE=true to enable.');
     }
-    const response = await this.client.put(`/shelves/${id}`, data);
+    const response = await withEditLock(this.itemLockKey('shelf', id), () => this.client.put(`/shelves/${id}`, data));
     return this.enhanceShelfResponse(response.data);
   }
 
