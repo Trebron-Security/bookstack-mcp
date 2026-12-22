@@ -1083,8 +1083,10 @@ export class BookStackClient {
     try {
       // For binary formats (PDF, ZIP), return BookStack web URL using slugs
       if (format === 'pdf' || format === 'zip') {
-        // First fetch the page data to get slugs
-        const page = await this.getPage(id);
+        // Only the page and book slugs and names are needed. Read /pages/{id} directly:
+        // getPage() defaults to Markdown, which for a WYSIWYG page adds an
+        // /export/markdown request (refused without Export Content) and a URL lookup.
+        const page = (await this.client.get(`/pages/${id}`)).data;
         const book = await this.getBook(page.book_id);
         
         // Construct the correct web URL with slugs
@@ -1156,8 +1158,9 @@ export class BookStackClient {
   async exportChapter(id: number, format: 'html' | 'pdf' | 'markdown' | 'plaintext' | 'zip'): Promise<any> {
     // For binary formats (PDF, ZIP), return BookStack web URL using slugs
     if (format === 'pdf' || format === 'zip') {
-      // First fetch the chapter data to get slugs
-      const chapter = await this.getChapter(id);
+      // Read /chapters/{id} directly: getChapter() also resolves the chapter's URL,
+      // which can sweep /books for slugs that getBook() below returns anyway.
+      const chapter = (await this.client.get(`/chapters/${id}`)).data;
       const book = await this.getBook(chapter.book_id);
       
       // Construct the correct web URL with both book and chapter slugs
