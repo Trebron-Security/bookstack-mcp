@@ -1,9 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 import { parseRequestCredentials } from './request-credentials.js';
+import { startHttpServer, type HttpServerProcess } from './test-support/http-server.js';
 
 test('credential headers are opt-in, require both values and reject duplicate values', () => {
   assert.equal(parseRequestCredentials({ 'x-bookstack-token-id': 'one' }, false), undefined);
@@ -27,25 +26,16 @@ test('HTTP session resolves each request identity with isolated caches and envir
   });
   await new Promise<void>(resolve => api.listen(0, '127.0.0.1', resolve));
   const apiPort = (api.address() as any).port;
-  const port = 8413;
-  const base = `http://127.0.0.1:${port}`;
-  const processServer = spawn(process.execPath, ['--import', 'tsx', fileURLToPath(new URL('./index.ts', import.meta.url))], {
-    stdio: 'ignore',
-    env: { ...process.env, MCP_TRANSPORT: 'http', MCP_HTTP_HOST: '127.0.0.1', MCP_HTTP_PORT: String(port),
-      MCP_OAUTH_ENABLE: 'false', BOOKSTACK_BASE_URL: `http://127.0.0.1:${apiPort}`,
-      BOOKSTACK_TOKEN_ID: 'service', BOOKSTACK_TOKEN_SECRET: 'secret', BOOKSTACK_ALLOW_REQUEST_CREDENTIALS: 'true' }
-  });
   const headers = { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' };
   let id = 0;
+  let processServer: HttpServerProcess | undefined;
   try {
-    let ready = false;
-    // A deadline, not a retry count: tsx startup under arm64 emulation in the image build takes seconds
-    for (const deadline = Date.now() + 60_000; Date.now() < deadline;) {
-      try { ready = (await fetch(`${base}/health`)).ok; } catch {}
-      if (ready) break;
-      await new Promise(resolve => setTimeout(resolve, 50));
-    }
-    assert.ok(ready);
+    // An OS-assigned port, and a 60 s startup deadline: tsx under arm64 emulation in the image build takes seconds
+    processServer = await startHttpServer({
+      env: { ...process.env, MCP_OAUTH_ENABLE: 'false', BOOKSTACK_BASE_URL: `http://127.0.0.1:${apiPort}`,
+        BOOKSTACK_TOKEN_ID: 'service', BOOKSTACK_TOKEN_SECRET: 'secret', BOOKSTACK_ALLOW_REQUEST_CREDENTIALS: 'true' }
+    });
+    const base = processServer.base;
     const initialized = await fetch(`${base}/mcp`, { method: 'POST', headers, body: JSON.stringify({
       jsonrpc: '2.0', id: ++id, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } }
     }) });
@@ -73,9 +63,7 @@ test('HTTP session resolves each request identity with isolated caches and envir
     assert.equal(partial.status, 400);
     await partial.text();
   } finally {
-    const exited = new Promise(resolve => processServer.once('exit', resolve));
-    processServer.kill('SIGTERM');
-    await exited;
+    await processServer?.stop();
     await new Promise<void>(resolve => api.close(() => resolve()));
   }
 });

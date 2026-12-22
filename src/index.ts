@@ -1641,7 +1641,10 @@ async function startHttp(config: AppConfig): Promise<void> {
   });
 
   httpServer.listen(port, host, () => {
-    console.error(`BookStack MCP server listening on http://${host}:${port}`);
+    // Report the bound port: MCP_HTTP_PORT=0 lets the OS choose a free one.
+    const address = httpServer.address();
+    const boundPort = address && typeof address === "object" ? address.port : port;
+    console.error(`BookStack MCP server listening on http://${host}:${boundPort}`);
     console.error(`  Streamable HTTP: ${mcpPath}`);
     console.error(
       allowedHosts
