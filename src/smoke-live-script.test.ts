@@ -17,7 +17,24 @@ const BOOK_ID = 7;
 const SECRET = 'example-smoke-token-secret';
 const PRIVATE_BODY = 'Existing page body that must never be printed';
 
-interface MockOptions { bookStatus?: number; failAttachmentDelete?: boolean; noComments?: boolean; wrongBook?: boolean }
+interface MockOptions {
+  bookStatus?: number;
+  failAttachmentDelete?: boolean;
+  /** Every /api/comments route answers 404, as on BookStack before v25.11. */
+  noComments?: boolean;
+  /** Comments can be listed and read, but POST /api/comments answers 404. */
+  noCommentCreate?: boolean;
+  wrongBook?: boolean;
+  /** A PUT that sends tags saves none, so the page loses its run tag. */
+  dropTagsOnUpdate?: boolean;
+  /** The create responses name this existing item instead of the one just created. */
+  pageReceiptId?: number;
+  attachmentReceiptId?: number;
+  commentReceiptId?: number;
+}
+
+const EXISTING_ATTACHMENT = 55;
+const EXISTING_COMMENT = 56;
 
 /** A small stateful BookStack: pages, attachments and comments in memory. */
 function mockBookStack(options: MockOptions = {}) {
@@ -29,8 +46,13 @@ function mockBookStack(options: MockOptions = {}) {
     raw_html: `<p id="bkmrk-a">${PRIVATE_BODY}</p>`, html: `<p id="bkmrk-a">${PRIVATE_BODY}</p>`, markdown: '',
     revision_count: 4, updated_at: stamp(), tags: [], draft: false, priority: 0
   }]]);
-  const attachments = new Map<number, Record<string, any>>();
-  const comments = new Map<number, Record<string, any>>();
+  // Existing content on the existing page: the script must never change or delete it.
+  const attachments = new Map<number, Record<string, any>>([[EXISTING_ATTACHMENT, {
+    id: EXISTING_ATTACHMENT, name: 'Existing attachment', uploaded_to: 11, external: true, extension: ''
+  }]]);
+  const comments = new Map<number, Record<string, any>>([[EXISTING_COMMENT, {
+    id: EXISTING_COMMENT, commentable_id: 11, commentable_type: 'page', html: '<p>Existing comment</p>'
+  }]]);
   const writes: string[] = [];
   const searches: string[] = [];
   const strip = (html: string) => html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
@@ -75,7 +97,7 @@ function mockBookStack(options: MockOptions = {}) {
           raw_html: body.html, html: body.html, markdown: '', revision_count: 1, updated_at: stamp(),
           tags: body.tags ?? [], draft: false, priority: 0
         });
-        return json(200, pages.get(id));
+        return json(200, pages.get(options.pageReceiptId ?? id));
       }
       const bookId = Number(url.searchParams.get('filter[book_id]'));
       const data = [...pages.values()].filter(page => page.book_id === bookId)
@@ -93,7 +115,7 @@ function mockBookStack(options: MockOptions = {}) {
       if (method === 'PUT') {
         const body = await readJson(req);
         if (typeof body.html === 'string') Object.assign(page, { raw_html: body.html, html: body.html, markdown: '' });
-        if (Array.isArray(body.tags)) page.tags = body.tags;
+        if (Array.isArray(body.tags)) page.tags = options.dropTagsOnUpdate ? [] : body.tags;
         page.revision_count += 1;
         page.updated_at = stamp();
       }
@@ -105,7 +127,7 @@ function mockBookStack(options: MockOptions = {}) {
         const body = await readJson(req);
         const id = nextId++;
         attachments.set(id, { id, name: body.name, uploaded_to: body.uploaded_to, external: true, extension: '' });
-        return json(200, attachments.get(id));
+        return json(200, attachments.get(options.attachmentReceiptId ?? id));
       }
       const pageId = Number(url.searchParams.get('filter[uploaded_to]'));
       const data = [...attachments.values()].filter(item => item.uploaded_to === pageId);
@@ -121,19 +143,25 @@ function mockBookStack(options: MockOptions = {}) {
     if (path === '/api/comments') {
       if (options.noComments) return json(404, { error: { message: 'Not found' } });
       if (method === 'POST') {
+        if (options.noCommentCreate) return json(404, { error: { message: 'Not found' } });
         const body = await readJson(req);
         const id = nextId++;
         comments.set(id, { id, commentable_id: body.page_id, commentable_type: 'page', html: body.html });
-        return json(200, comments.get(id));
+        return json(200, comments.get(options.commentReceiptId ?? id));
       }
+      // Like BookStack, the listing leaves out each comment's html.
       const pageId = Number(url.searchParams.get('filter[commentable_id]'));
-      const data = [...comments.values()].filter(item => item.commentable_id === pageId);
+      const data = [...comments.values()].filter(item => item.commentable_id === pageId)
+        .map(({ html: _h, ...meta }) => meta);
       return json(200, { data, total: data.length });
     }
     const commentMatch = path.match(/^\/api\/comments\/(\d+)$/);
-    if (method === 'DELETE' && commentMatch) {
-      comments.delete(Number(commentMatch[1]));
-      return json(204);
+    if (commentMatch) {
+      if (options.noComments) return json(404, { error: { message: 'Not found' } });
+      const id = Number(commentMatch[1]);
+      if (!comments.has(id)) return json(404, { error: { message: 'Not found' } });
+      if (method === 'DELETE') { comments.delete(id); return json(204); }
+      return json(200, comments.get(id));
     }
 
     json(404, { error: { message: 'Not found' } });
@@ -207,14 +235,28 @@ test('read checks pass without writing, printing neither tokens nor page bodies'
   }
 });
 
+const writeRun = (base: string) => runScript({
+  BOOKSTACK_BASE_URL: base, BOOKSTACK_TOKEN_ID: 'example-id', BOOKSTACK_TOKEN_SECRET: SECRET,
+  BOOKSTACK_ENABLE_WRITE: 'true', SMOKE_BOOK_ID: String(BOOK_ID), SMOKE_WRITE: '1'
+});
+
+/** The existing page, its attachment and its comment were neither changed nor deleted. */
+function assertExistingUntouched(mock: ReturnType<typeof mockBookStack>, stdout: string) {
+  const page = mock.pages.get(11);
+  assert.ok(page, `existing page deleted\n${stdout}`);
+  assert.equal(page.revision_count, 4, stdout);
+  assert.deepEqual(page.tags, [], stdout);
+  assert.ok(mock.attachments.has(EXISTING_ATTACHMENT), `existing attachment deleted\n${stdout}`);
+  assert.ok(mock.comments.has(EXISTING_COMMENT), `existing comment deleted\n${stdout}`);
+  const existing = new RegExp(`/api/(pages/11|attachments/${EXISTING_ATTACHMENT}|comments/${EXISTING_COMMENT})$`);
+  assert.deepEqual(mock.writes.filter(write => existing.test(write)), [], stdout);
+}
+
 test('write checks create, verify and delete only their own content', { skip }, async () => {
   const mock = mockBookStack();
   const base = await mock.listen();
   try {
-    const run = await runScript({
-      BOOKSTACK_BASE_URL: base, BOOKSTACK_TOKEN_ID: 'example-id', BOOKSTACK_TOKEN_SECRET: SECRET,
-      BOOKSTACK_ENABLE_WRITE: 'true', SMOKE_BOOK_ID: String(BOOK_ID), SMOKE_WRITE: '1'
-    });
+    const run = await writeRun(base);
     assert.equal(run.code, 0, run.stdout + run.stderr);
     assert.doesNotMatch(run.stdout, /^(FAIL|SKIP) /m, run.stdout);
     for (const check of ['create_page', 'read back raw', 'read back html', 'read back markdown', 'read back text',
@@ -222,12 +264,11 @@ test('write checks create, verify and delete only their own content', { skip }, 
       'delete_comment', 'delete_attachment', 'delete_page']) {
       assert.equal(rowStatus(run.stdout, check), 'PASS', `${check}\n${run.stdout}`);
     }
-    // Everything created was deleted; the existing page was neither changed nor deleted.
+    // Everything created was deleted; existing content was neither changed nor deleted.
     assert.deepEqual([...mock.pages.keys()], [11]);
-    assert.equal(mock.pages.get(11)!.revision_count, 4);
-    assert.equal(mock.attachments.size, 0);
-    assert.equal(mock.comments.size, 0);
-    assert.ok(mock.writes.every(write => !write.includes('/api/pages/11')), mock.writes.join('\n'));
+    assert.deepEqual([...mock.attachments.keys()], [EXISTING_ATTACHMENT]);
+    assert.deepEqual([...mock.comments.keys()], [EXISTING_COMMENT]);
+    assertExistingUntouched(mock, run.stdout);
     assert.ok(!(run.stdout + run.stderr).includes(SECRET));
   } finally {
     await mock.close();
@@ -238,39 +279,113 @@ test('a failed cleanup fails the run and names what was left; missing comments a
   const mock = mockBookStack({ failAttachmentDelete: true, noComments: true });
   const base = await mock.listen();
   try {
-    const run = await runScript({
-      BOOKSTACK_BASE_URL: base, BOOKSTACK_TOKEN_ID: 'example-id', BOOKSTACK_TOKEN_SECRET: SECRET,
-      BOOKSTACK_ENABLE_WRITE: 'true', SMOKE_BOOK_ID: String(BOOK_ID), SMOKE_WRITE: '1'
-    });
+    const run = await writeRun(base);
     assert.equal(run.code, 1, run.stdout + run.stderr);
     assert.equal(rowStatus(run.stdout, 'create_comment'), 'SKIP');
+    assert.match(run.stdout, /get_comments answered HTTP 404/);
+    assert.ok(!mock.writes.some(write => write.startsWith('POST /api/comments')), 'create_comment was called');
     assert.equal(rowStatus(run.stdout, 'delete_attachment'), 'FAIL');
     assert.equal(rowStatus(run.stdout, 'delete_page'), 'PASS');
-    const [attachmentId] = mock.attachments.keys();
-    assert.match(run.stdout, new RegExp(`Not deleted, remove by hand: attachment ${attachmentId}\\.`));
+    const left = [...mock.attachments.keys()].filter(id => id !== EXISTING_ATTACHMENT);
+    assert.equal(left.length, 1);
+    assert.match(run.stdout, new RegExp(`Not deleted, remove by hand: attachment ${left[0]}\\.`));
     assert.match(run.stdout, /1 failed/);
   } finally {
     await mock.close();
   }
 });
 
-test('a page saved outside the sandbox book is deleted, not edited', { skip }, async () => {
+test('a comments API that lists but cannot create fails the run instead of skipping', { skip }, async () => {
+  const mock = mockBookStack({ noCommentCreate: true });
+  const base = await mock.listen();
+  try {
+    const run = await writeRun(base);
+    assert.equal(run.code, 1, run.stdout + run.stderr);
+    assert.equal(rowStatus(run.stdout, 'create_comment'), 'FAIL', run.stdout);
+    assert.match(run.stdout, /create_comment: .*HTTP 404/);
+    assert.equal(rowStatus(run.stdout, 'delete_comment'), undefined);
+    assert.equal(rowStatus(run.stdout, 'delete_page'), 'PASS');
+    assert.match(run.stdout, /1 failed/);
+  } finally {
+    await mock.close();
+  }
+});
+
+test('a page saved outside the sandbox book is neither edited nor deleted', { skip }, async () => {
   const mock = mockBookStack({ wrongBook: true });
   const base = await mock.listen();
   try {
-    const run = await runScript({
-      BOOKSTACK_BASE_URL: base, BOOKSTACK_TOKEN_ID: 'example-id', BOOKSTACK_TOKEN_SECRET: SECRET,
-      BOOKSTACK_ENABLE_WRITE: 'true', SMOKE_BOOK_ID: String(BOOK_ID), SMOKE_WRITE: '1'
-    });
+    const run = await writeRun(base);
     assert.equal(run.code, 1, run.stdout + run.stderr);
     assert.equal(rowStatus(run.stdout, 'create_page'), 'FAIL');
     assert.match(run.stdout, new RegExp(`saved in book ${BOOK_ID + 1}`));
     assert.equal(rowStatus(run.stdout, 'other write checks'), 'SKIP');
+    assert.equal(rowStatus(run.stdout, 'delete_page'), undefined);
+    assert.deepEqual(mock.writes, ['POST /api/pages']);
+    assert.deepEqual([...mock.pages.keys()], [11, 100]);
+    assert.match(run.stdout, /search for \[mcp-smoke=[0-9a-z]+\] and delete it by hand/);
+  } finally {
+    await mock.close();
+  }
+});
+
+test('a create_page receipt naming an existing page stops the write checks and deletes nothing', { skip }, async () => {
+  const mock = mockBookStack({ pageReceiptId: 11 });
+  const base = await mock.listen();
+  try {
+    const run = await writeRun(base);
+    assert.equal(run.code, 1, run.stdout + run.stderr);
+    assert.equal(rowStatus(run.stdout, 'create_page'), 'FAIL', run.stdout);
+    assert.match(run.stdout, /page 11 is not the page this run saved/);
+    assert.equal(rowStatus(run.stdout, 'other write checks'), 'SKIP');
+    for (const check of ['read back raw', 'replace_in_page', 'update_page tags', 'create_attachment', 'create_comment', 'delete_page']) {
+      assert.equal(rowStatus(run.stdout, check), undefined, `${check} ran\n${run.stdout}`);
+    }
+    // Only the create was sent. The page it really made (100) is left for the search hint.
+    assert.deepEqual(mock.writes, ['POST /api/pages']);
+    assertExistingUntouched(mock, run.stdout);
+    assert.ok(mock.pages.has(100));
+    assert.match(run.stdout, /search for \[mcp-smoke=[0-9a-z]+\] and delete it by hand/);
+    assert.ok(!(run.stdout + run.stderr).includes(PRIVATE_BODY), 'page body printed');
+  } finally {
+    await mock.close();
+  }
+});
+
+test('attachment and comment receipts naming existing items are neither kept nor deleted', { skip }, async () => {
+  const mock = mockBookStack({ attachmentReceiptId: EXISTING_ATTACHMENT, commentReceiptId: EXISTING_COMMENT });
+  const base = await mock.listen();
+  try {
+    const run = await writeRun(base);
+    assert.equal(run.code, 1, run.stdout + run.stderr);
+    assert.equal(rowStatus(run.stdout, 'create_attachment'), 'FAIL', run.stdout);
+    assert.match(run.stdout, new RegExp(`does not list attachment ${EXISTING_ATTACHMENT} on page 100`));
+    assert.equal(rowStatus(run.stdout, 'create_comment'), 'FAIL', run.stdout);
+    assert.match(run.stdout, new RegExp(`does not list comment ${EXISTING_COMMENT} on page 100`));
+    assert.equal(rowStatus(run.stdout, 'delete_attachment'), undefined);
+    assert.equal(rowStatus(run.stdout, 'delete_comment'), undefined);
+    // The confirmed page itself is still cleaned up; what the run added stays on it.
     assert.equal(rowStatus(run.stdout, 'delete_page'), 'PASS');
-    const created = mock.writes.filter(write => /^(PUT|DELETE) \/api\/pages\/\d+$/.test(write));
-    assert.equal(created.length, 1, mock.writes.join('\n'));
-    assert.match(created[0], /^DELETE /);
     assert.deepEqual([...mock.pages.keys()], [11]);
+    assertExistingUntouched(mock, run.stdout);
+  } finally {
+    await mock.close();
+  }
+});
+
+test('a page that lost its run tag is not deleted and is named for removal by hand', { skip }, async () => {
+  const mock = mockBookStack({ dropTagsOnUpdate: true });
+  const base = await mock.listen();
+  try {
+    const run = await writeRun(base);
+    assert.equal(run.code, 1, run.stdout + run.stderr);
+    assert.equal(rowStatus(run.stdout, 'update_page tags'), 'FAIL', run.stdout);
+    assert.equal(rowStatus(run.stdout, 'delete_page'), 'FAIL', run.stdout);
+    assert.match(run.stdout, /page 100 was not deleted: .*no mcp-smoke=/);
+    assert.ok(!mock.writes.includes('DELETE /api/pages/100'), mock.writes.join('\n'));
+    assert.ok(mock.pages.has(100));
+    assert.match(run.stdout, new RegExp(`Not deleted, remove by hand: page 100 in book ${BOOK_ID}\\.`));
+    assertExistingUntouched(mock, run.stdout);
   } finally {
     await mock.close();
   }

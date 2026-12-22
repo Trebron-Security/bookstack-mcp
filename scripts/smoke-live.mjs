@@ -5,9 +5,12 @@
 // with the MCP SDK client, lists the tools and reads one sandbox book (SMOKE_BOOK_ID).
 // With SMOKE_WRITE=1 it also creates a page in that book, reads it back in every
 // format, edits it, replaces its tags, adds a link attachment and a comment, then
-// deletes everything it created (the page goes to the recycle bin). It never touches
-// content it did not create. Prints a pass/fail table; exits 1 if any check failed
-// and 2 if the environment is incomplete. See CONTRIBUTING.md.
+// deletes everything it created (the page goes to the recycle bin). An ID returned
+// by the server under test is never trusted on its own: the script edits or deletes
+// only what it has read back as its own (sandbox book, run name, run tag, saved text),
+// so a server that returns the wrong ID cannot make it touch other content.
+// Prints a pass/fail table; exits 1 if any check failed and 2 if the environment is
+// incomplete. See CONTRIBUTING.md.
 //
 // Output is limited to IDs, counts and short snippets: never tokens or page bodies.
 import { randomBytes } from 'node:crypto';
@@ -312,17 +315,39 @@ async function main() {
       return;
     }
 
-    // Write checks: everything created here is tracked and deleted in the finally below.
+    // Write checks. Only IDs confirmed as this run's own content are recorded in
+    // `created`; the finally below deletes those and nothing else.
     const hex = randomBytes(4).toString('hex');
     const marker = `smokemarker${hex}`;
     const before = `smokebefore${hex}`;
     const after = `smokeafter${hex}`;
+    const pageName = `MCP smoke test ${runId}`;
     const created = { page: 0, attachment: 0, comment: 0 };
+
+    /**
+     * Reads page `id` back with get_page and lists why it is not the page this run
+     * saved: empty when it is. The run ID and marker are random, so only this run's
+     * page carries them.
+     */
+    const notOwnPage = async (id, { withMarker }) => {
+      const page = await call('get_page', { id, format: 'raw' });
+      if (page?.id !== id) return [`get_page returned page ${page?.id}`];
+      const problems = [];
+      if (page.book_id !== bookId) problems.push(`it is in book ${page.book_id}`);
+      if (page.name !== pageName) problems.push('it has another name');
+      const tagged = Array.isArray(page.tags) && page.tags.some(tag => tag?.name === TAG && tag?.value === runId);
+      if (!tagged) problems.push(`it has no ${TAG}=${runId} tag`);
+      if (withMarker && !(typeof page.content === 'string' && page.content.includes(marker))) {
+        problems.push('its content lacks the text this run saved');
+      }
+      return problems;
+    };
+
     try {
       const createStatus = await check('create_page', async () => {
         const receipt = await call('create_page', {
           book_id: bookId,
-          name: `MCP smoke test ${runId}`,
+          name: pageName,
           html: `<p>Smoke test page ${marker}, created by scripts/smoke-live.mjs and deleted when the run ends.</p>\n` +
             `<p>Replace target: ${before}</p>`,
           tags: [{ name: TAG, value: runId }],
@@ -330,14 +355,16 @@ async function main() {
           changelog: 'MCP smoke test'
         });
         ensure(Number.isInteger(receipt?.id) && receipt.id > 0, 'the receipt has no page ID');
+        ensure(receipt.book_id === bookId, `the receipt says the page was saved in book ${receipt.book_id}`);
+        const problems = await notOwnPage(receipt.id, { withMarker: true });
+        ensure(problems.length === 0, `page ${receipt.id} is not the page this run saved: ${problems.join('; ')}`);
         created.page = receipt.id;
-        ensure(receipt.book_id === bookId, `the page was saved in book ${receipt.book_id}`);
         return `page ${receipt.id}, editor ${receipt.editor ?? '?'}, revision ${receipt.revision_count ?? '?'}`;
       });
-      // Without an ID the page may still have been saved; the summary says how to find it.
+      // Unconfirmed, a page may still have been saved; the summary says how to find it.
       pageMayExist = !created.page;
       if (createStatus !== 'PASS') {
-        record('SKIP', 'other write checks', created.page ? 'create_page failed; only deleting its page' : 'no page to work on');
+        record('SKIP', 'other write checks', 'no page confirmed as this run\'s, so nothing else is written or deleted');
         return;
       }
       const pageId = created.page;
@@ -363,12 +390,19 @@ async function main() {
         return `${saved.length} tags saved; content kept`;
       });
 
+      // An attachment or comment is recorded for deletion only once the confirmed
+      // page's listing shows its ID with what this run sent. One that cannot be
+      // confirmed stays on the test page.
       await check('create_attachment', async () => {
-        const attachment = await call('create_attachment', { name: `MCP smoke link ${runId}`, uploaded_to: pageId, link: 'https://example.com/' });
+        const name = `MCP smoke link ${runId}`;
+        const attachment = await call('create_attachment', { name, uploaded_to: pageId, link: 'https://example.com/' });
         ensure(Number.isInteger(attachment?.id) && attachment.id > 0, 'the response has no attachment ID');
-        created.attachment = attachment.id;
         const list = await call('get_attachments', { filter: { uploaded_to: pageId }, count: 50 });
-        ensure(Array.isArray(list?.data) && list.data.some(item => item.id === attachment.id), 'get_attachments does not list it on the page');
+        ensure(Array.isArray(list?.data), 'get_attachments returned no list');
+        const entry = list.data.find(item => item?.id === attachment.id && item.uploaded_to === pageId);
+        ensure(entry, `get_attachments does not list attachment ${attachment.id} on page ${pageId}`);
+        ensure(entry.name === name, `attachment ${attachment.id} on page ${pageId} does not have the name this run gave it`);
+        created.attachment = attachment.id;
         return `link attachment ${attachment.id}, listed on the page`;
       });
 
@@ -376,19 +410,28 @@ async function main() {
         record('SKIP', 'create_comment', 'the server does not list comment tools');
       } else {
         await check('create_comment', async () => {
-          let comment;
+          // BookStack before v25.11 has no comments API and answers 404 to the list.
+          // Once the list works, a 404 from create_comment is a failure, not a skip.
           try {
-            comment = await call('create_comment', { page_id: pageId, html: `<p>MCP smoke test comment ${runId}</p>` });
+            await call('get_comments', { page_id: pageId, count: 1 });
           } catch (error) {
             if (error instanceof ToolError && /HTTP 404/.test(error.text)) {
-              return new Skip('BookStack has no comments API here (needs v25.11+)');
+              return new Skip('get_comments answered HTTP 404: no comments API here (needs BookStack v25.11+)');
             }
             throw error;
           }
+          const body = `MCP smoke test comment ${runId}`;
+          const comment = await call('create_comment', { page_id: pageId, html: `<p>${body}</p>` });
           ensure(Number.isInteger(comment?.id) && comment.id > 0, 'the response has no comment ID');
-          created.comment = comment.id;
           const list = await call('get_comments', { page_id: pageId });
-          ensure(Array.isArray(list?.data) && list.data.some(item => item.id === comment.id), 'get_comments does not list it on the page');
+          ensure(Array.isArray(list?.data), 'get_comments returned no list');
+          ensure(list.data.some(item => item?.id === comment.id && item.commentable_id === pageId),
+            `get_comments does not list comment ${comment.id} on page ${pageId}`);
+          // The listing has no body, so read the comment itself.
+          const saved = await call('get_comment', { id: comment.id });
+          ensure(saved?.id === comment.id && typeof saved.html === 'string' && saved.html.includes(body),
+            `comment ${comment.id} does not hold the text this run posted`);
+          created.comment = comment.id;
           return `comment ${comment.id}, listed on the page`;
         });
       }
@@ -406,6 +449,11 @@ async function main() {
       if (created.page) {
         const id = created.page;
         const status = await check('delete_page', async () => {
+          // Checked again just before the delete: still this run's page.
+          const problems = await notOwnPage(id, { withMarker: false });
+          if (problems.length) {
+            throw new Error(`page ${id} was not deleted: it no longer reads as this run's page (${problems.join('; ')})`);
+          }
           await call('delete_page', { id });
           try {
             await call('get_page', { id, format: 'raw' });
@@ -433,7 +481,8 @@ async function main() {
     console.log(`Not deleted, remove by hand: ${leftovers.join('; ')}.`);
   }
   if (pageMayExist) {
-    console.log(`create_page failed. If BookStack saved the page anyway, search for [${TAG}=${runId}] and delete it.`);
+    console.log('No page was confirmed as this run\'s, so nothing else was written or deleted. ' +
+      `If BookStack saved one, search for [${TAG}=${runId}] and delete it by hand.`);
   }
   if (failed) printServerLog();
   return failed ? 1 : 0;
