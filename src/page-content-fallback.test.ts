@@ -137,7 +137,18 @@ test('pages with content never come back empty in another format', async (t) => 
       assert.match(page.content_note, /no Markdown source/);
       assert.match(page.content_note, /refused/);
       assert.match(page.content_note, /Export Content permission/);
+      // The substitute is the reader view (includes expanded, content filtered), so the note
+      // says not to save it back and where the editable source is.
+      assert.match(page.content_note, /rendered reader view, not the stored source/);
+      assert.match(page.content_note, /read format raw and send that back as update_page\.html/);
       for (const field of ['html', 'markdown', 'raw_html', 'text']) assert.equal(field in page, false, field);
+
+      // Every substitute carries that warning, whatever the cause, and get_page says so too.
+      const withInclude = await call('get_page', { id: 5 });
+      assert.equal(withInclude.content, INCLUDE_RENDERED);
+      assert.match(withInclude.content_note, /read format raw/);
+      const getPage = (await client.listTools()).tools.find(tool => tool.name === 'get_page');
+      assert.match(getPage!.description!, /reader view; to edit the page, read format raw/);
 
       // Paging works on the HTML that is returned.
       const first = await call('get_page', { id: 1, limit: 10 });
@@ -154,6 +165,7 @@ test('pages with content never come back empty in another format', async (t) => 
       assert.equal(empty.content, RENDERED);
       assert.match(empty.content_note, /returned nothing/);
       assert.doesNotMatch(empty.content_note, /permission/);
+      assert.match(empty.content_note, /read format raw/);
 
       exportMode = 'error';
       const failed = await call('get_page', { id: 1 });
@@ -196,6 +208,7 @@ test('pages with content never come back empty in another format', async (t) => 
       assert.equal(page.content_format, 'html');
       assert.equal(page.content, pages[4].html);
       assert.match(page.content_note, /no plain text/);
+      assert.match(page.content_note, /read format raw/);
 
       // A page with text is unchanged.
       const text = await call('get_page', { id: 1, format: 'text' });

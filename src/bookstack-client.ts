@@ -415,19 +415,26 @@ const DEFAULT_CONTENT_LIMIT = 50000;
 type MarkdownExportProblem = 'refused' | 'failed' | 'empty';
 
 /**
+ * Ends every note on a rendered-HTML substitute. Rendering expands {{@id#section}} includes
+ * and filters content, so that HTML edited and saved back would turn includes into static
+ * copies and drop what was filtered; the stored source is format raw.
+ */
+const RENDERED_SUBSTITUTE_EDIT_NOTE = ' It is the rendered reader view, not the stored source: to edit the page, read format raw and send that back as update_page.html.';
+
+/**
  * The note returned with a page whose requested Markdown or plain text came back empty
  * while the page has HTML, so its HTML is returned instead.
  */
 function contentFallbackNote(format: 'markdown' | 'text', exportProblem?: MarkdownExportProblem): string {
   if (format === 'text') {
-    return 'This page has no plain text (it may hold only images or embeds), so its rendered HTML is returned instead.';
+    return `This page has no plain text (it may hold only images or embeds), so its rendered HTML is returned instead.${RENDERED_SUBSTITUTE_EDIT_NOTE}`;
   }
   const exportPart =
     exportProblem === 'refused' ? " and BookStack refused its Markdown export, which needs the Export Content permission on the API account"
       : exportProblem === 'failed' ? " and BookStack's Markdown export failed"
       : exportProblem === 'empty' ? " and BookStack's Markdown export returned nothing"
       : '';
-  return `This page has no Markdown source (its content is stored as HTML)${exportPart}, so its rendered HTML is returned instead.`;
+  return `This page has no Markdown source (its content is stored as HTML)${exportPart}, so its rendered HTML is returned instead.${RENDERED_SUBSTITUTE_EDIT_NOTE}`;
 }
 
 /**
