@@ -1,0 +1,496 @@
+#!/usr/bin/env node
+// Live smoke test of this checkout against a real, disposable BookStack.
+//
+// Starts src/index.ts with tsx over stdio using the caller's environment, connects
+// with the MCP SDK client, lists the tools and reads one sandbox book (SMOKE_BOOK_ID).
+// With SMOKE_WRITE=1 it also creates a page in that book, reads it back in every
+// format, edits it, replaces its tags, adds a link attachment and a comment, then
+// deletes everything it created (the page goes to the recycle bin). An ID returned
+// by the server under test is never trusted on its own: the script edits or deletes
+// only what it has read back as its own (sandbox book, run name, run tag, saved text),
+// so a server that returns the wrong ID cannot make it touch other content.
+// Prints a pass/fail table; exits 1 if any check failed and 2 if the environment is
+// incomplete. See CONTRIBUTING.md.
+//
+// Output is limited to IDs, counts and short snippets: never tokens or page bodies.
+import { randomBytes } from 'node:crypto';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+
+// The tools this branch registers. A server listing more than these is fine.
+const READ_TOOLS = [
+  'search_content', 'search_pages', 'get_books', 'get_book', 'get_pages', 'get_page',
+  'get_chapters', 'get_chapter', 'export_page', 'export_book', 'export_chapter',
+  'get_recent_changes', 'get_shelves', 'get_shelf', 'get_attachments', 'get_attachment',
+  'get_comments', 'get_comment', 'get_revisions', 'get_revision', 'get_revision_changes',
+  'find_users', 'get_recycle_bin', 'list_images'
+];
+const WRITE_TOOLS = [
+  'create_image', 'delete_image', 'create_book', 'create_chapter', 'update_book',
+  'update_chapter', 'create_page', 'update_page', 'replace_in_page', 'create_shelf',
+  'update_shelf', 'delete_shelf', 'create_attachment', 'update_attachment',
+  'delete_attachment', 'delete_book', 'delete_chapter', 'delete_page', 'create_comment',
+  'update_comment', 'delete_comment', 'restore_revision', 'restore_deleted',
+  'permanently_delete'
+];
+// Write checks need these; comments are checked only when create_comment is listed.
+const WRITE_CHECK_TOOLS = ['create_page', 'update_page', 'replace_in_page', 'create_attachment', 'delete_attachment', 'delete_page'];
+// raw first: the other formats are judged against whether the page has stored HTML.
+const FORMATS = ['raw', 'html', 'markdown', 'text'];
+const TAG = 'mcp-smoke';
+
+const USAGE = `Usage, from the repository root after npm ci:
+  SMOKE_BOOK_ID=<sandbox book id> node --env-file=.env scripts/smoke-live.mjs
+
+Required: BOOKSTACK_BASE_URL, BOOKSTACK_TOKEN_ID and BOOKSTACK_TOKEN_SECRET, as for the
+server, and SMOKE_BOOK_ID, the ID of a book on a disposable or sandbox wiki.
+Optional: SMOKE_WRITE=1 (needs BOOKSTACK_ENABLE_WRITE=true) creates, edits and deletes a
+test page in that book. SMOKE_SEARCH_QUERY searches for that instead of the book's name.
+Details: CONTRIBUTING.md, "Live smoke test".`;
+
+const secrets = [process.env.BOOKSTACK_TOKEN_ID, process.env.BOOKSTACK_TOKEN_SECRET]
+  .filter(value => typeof value === 'string' && value.trim().length >= 4);
+
+/** Defence in depth: nothing printed should contain a token, but mask one if it does. */
+function redact(text) {
+  let out = String(text);
+  for (const secret of secrets) out = out.split(secret).join('[redacted]');
+  return out;
+}
+
+function snippet(value, max = 60) {
+  const text = String(value ?? '').replace(/\s+/g, ' ').trim();
+  return text.length > max ? `${text.slice(0, max - 3)}...` : text;
+}
+
+function readConfig(env) {
+  const problems = [];
+  for (const name of ['BOOKSTACK_BASE_URL', 'BOOKSTACK_TOKEN_ID', 'BOOKSTACK_TOKEN_SECRET', 'SMOKE_BOOK_ID']) {
+    if (!env[name]?.trim()) problems.push(`${name} is not set.`);
+  }
+  let origin = '';
+  if (env.BOOKSTACK_BASE_URL?.trim()) {
+    try {
+      const url = new URL(env.BOOKSTACK_BASE_URL.trim());
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error('scheme');
+      origin = url.origin;
+    } catch {
+      problems.push('BOOKSTACK_BASE_URL must be an absolute http(s) URL.');
+    }
+  }
+  const bookRaw = env.SMOKE_BOOK_ID?.trim() ?? '';
+  const bookId = /^[1-9][0-9]{0,14}$/.test(bookRaw) ? Number(bookRaw) : NaN;
+  if (bookRaw && !Number.isSafeInteger(bookId)) {
+    problems.push('SMOKE_BOOK_ID must be a positive whole number: the ID of the sandbox book.');
+  }
+  const writeRaw = (env.SMOKE_WRITE ?? '').trim().toLowerCase();
+  if (!['', '0', 'false', '1', 'true'].includes(writeRaw)) {
+    problems.push('SMOKE_WRITE must be 1 to run the write checks, or 0 or unset for read checks only.');
+  }
+  const write = writeRaw === '1' || writeRaw === 'true';
+  // Parsed exactly as the server parses it.
+  const serverWrite = env.BOOKSTACK_ENABLE_WRITE?.toLowerCase() === 'true';
+  if (write && !serverWrite) {
+    problems.push('SMOKE_WRITE=1 needs BOOKSTACK_ENABLE_WRITE=true, or the server lists no write tools.');
+  }
+  return { problems, origin, bookId, write, serverWrite, searchQuery: env.SMOKE_SEARCH_QUERY?.trim() ?? '' };
+}
+
+/** The caller's environment, pinned to stdio with the token pair: OAuth and account mapping need HTTP. */
+function serverEnv(env) {
+  const out = {};
+  for (const [name, value] of Object.entries(env)) if (typeof value === 'string') out[name] = value;
+  out.MCP_TRANSPORT = 'stdio';
+  out.MCP_OAUTH_ENABLE = 'false';
+  delete out.BOOKSTACK_USER_MAP_FILE;
+  delete out.BOOKSTACK_TEAM_MAP_FILE;
+  return out;
+}
+
+/** BookStack search syntax ({filters}, [tags], "exact", -negation) stripped from a name. */
+function searchTerms(name) {
+  return String(name ?? '').replace(/[{}[\]"\\]/g, ' ').split(/\s+/)
+    .filter(term => term && !term.startsWith('-')).join(' ');
+}
+
+class Skip {
+  constructor(reason) { this.reason = reason; }
+}
+
+class ToolError extends Error {
+  constructor(tool, text) {
+    super(`${tool}: ${text || 'error without a message'}`);
+    this.text = text;
+  }
+}
+
+function ensure(condition, message) {
+  if (!condition) throw new Error(message);
+}
+
+const rows = [];
+
+function record(status, check, detail = '') {
+  const text = snippet(redact(detail), 120);
+  rows.push({ status, check, detail: text });
+  console.log(`${status.padEnd(7)}${check.padEnd(22)}${text}`);
+}
+
+/** Runs one check and records it. Returns PASS, SKIP or FAIL. */
+async function check(name, fn) {
+  try {
+    const detail = await fn();
+    if (detail instanceof Skip) {
+      record('SKIP', name, detail.reason);
+      return 'SKIP';
+    }
+    record('PASS', name, detail ?? '');
+    return 'PASS';
+  } catch (error) {
+    record('FAIL', name, error instanceof Error ? error.message : String(error));
+    return 'FAIL';
+  }
+}
+
+async function main() {
+  const config = readConfig(process.env);
+  if (config.problems.length) {
+    console.error('Live smoke test not started:');
+    for (const problem of config.problems) console.error(`  - ${problem}`);
+    console.error(`\n${USAGE}`);
+    return 2;
+  }
+
+  let Client;
+  let StdioClientTransport;
+  try {
+    ({ Client } = await import('@modelcontextprotocol/sdk/client/index.js'));
+    ({ StdioClientTransport } = await import('@modelcontextprotocol/sdk/client/stdio.js'));
+  } catch {
+    console.error('Cannot load the MCP SDK client. Run npm ci in the repository root first.');
+    return 2;
+  }
+
+  const { bookId } = config;
+  const runId = `${Date.now().toString(36)}${randomBytes(3).toString('hex')}`;
+  console.log(`BookStack MCP live smoke test, run ${runId}`);
+  console.log(`Server src/index.ts over stdio; BookStack ${config.origin}; sandbox book ${bookId}; ` +
+    `write checks ${config.write ? 'on' : 'off'}.\n`);
+  console.log(`${'RESULT'.padEnd(7)}${'CHECK'.padEnd(22)}DETAIL`);
+
+  // Server diagnostics go to stderr. Keep the end of it for a failure report;
+  // the server never logs credentials or page content.
+  let stderrTail = '';
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: ['--import', 'tsx', join(root, 'src', 'index.ts')],
+    cwd: root,
+    env: serverEnv(process.env),
+    stderr: 'pipe'
+  });
+  transport.stderr?.on('data', chunk => { stderrTail = (stderrTail + chunk.toString('utf8')).slice(-8000); });
+  const printServerLog = () => {
+    const lines = redact(stderrTail).split(/\r?\n/).filter(Boolean).slice(-20);
+    if (lines.length) console.log(`\nServer stderr, last ${lines.length} lines:\n${lines.map(line => `  ${line}`).join('\n')}`);
+  };
+
+  const client = new Client({ name: 'bookstack-mcp-smoke', version: '1.0.0' });
+  try {
+    await client.connect(transport);
+  } catch (error) {
+    record('FAIL', 'connect', `could not start or reach the server: ${error instanceof Error ? error.message : error}`);
+    printServerLog();
+    await client.close().catch(() => {});
+    return 1;
+  }
+
+  const listed = new Set();
+  const call = async (name, args) => {
+    if (!listed.has(name)) throw new Error(`${name} is not listed by the server`);
+    const result = await client.callTool({ name, arguments: args });
+    const text = (Array.isArray(result.content) ? result.content : [])
+      .filter(part => part.type === 'text').map(part => part.text).join('');
+    if (result.isError) throw new ToolError(name, text);
+    try {
+      return JSON.parse(text);
+    } catch {
+      throw new Error(`${name} did not return JSON`);
+    }
+  };
+
+  const leftovers = [];
+  let pageMayExist = false;
+
+  // Returning early from here skips the remaining checks, never the summary.
+  const runChecks = async () => {
+    await check('tools/list', async () => {
+      const tools = (await client.listTools()).tools.map(tool => tool.name);
+      for (const name of tools) listed.add(name);
+      const missingRead = READ_TOOLS.filter(name => !listed.has(name));
+      ensure(missingRead.length === 0, `read tools missing: ${missingRead.join(', ')}`);
+      const writeListed = WRITE_TOOLS.filter(name => listed.has(name));
+      if (config.serverWrite) {
+        const missingWrite = WRITE_TOOLS.filter(name => !listed.has(name));
+        ensure(missingWrite.length === 0, `write tools missing although BOOKSTACK_ENABLE_WRITE=true: ${missingWrite.join(', ')}`);
+      } else {
+        ensure(writeListed.length === 0, `write tools listed although writes are off: ${writeListed.join(', ')}`);
+      }
+      return `${tools.length} tools; write tools ${writeListed.length ? 'listed' : 'not listed'}`;
+    });
+
+    // Read checks on the sandbox book.
+    let book = null;
+    await check('get_book', async () => {
+      const result = await call('get_book', { id: bookId });
+      ensure(result?.id === bookId, `returned book ${result?.id}, expected ${bookId}`);
+      book = result;
+      return `book ${bookId} "${snippet(result.name, 40)}"`;
+    });
+    if (!book) {
+      record('SKIP', 'other checks', 'the sandbox book could not be read, so nothing else ran');
+      return;
+    }
+
+    let firstPage = null;
+    await check('get_pages', async () => {
+      const result = await call('get_pages', { book_id: bookId, count: 20 });
+      ensure(Array.isArray(result?.data), 'the response has no data list');
+      const stray = result.data.filter(page => page.book_id !== bookId);
+      ensure(stray.length === 0, `${stray.length} listed pages belong to other books`);
+      firstPage = result.data[0] ?? null;
+      return `${result.data.length} of ${result.total ?? '?'} pages in the book`;
+    });
+
+    await check('search_content', async () => {
+      const own = config.searchQuery;
+      const query = own || searchTerms(book.name);
+      if (!query) return new Skip("the book's name has no searchable words; set SMOKE_SEARCH_QUERY");
+      const result = await call('search_content', own ? { query, count: 20 } : { query, type: 'book', count: 20 });
+      ensure(Array.isArray(result?.results), 'the response has no results list');
+      if (!own) {
+        ensure(result.results.some(item => item.type === 'book' && item.id === bookId),
+          `book ${bookId} is not in the first 20 book results for its name; set SMOKE_SEARCH_QUERY to search for something else`);
+      }
+      const n = result.results.length;
+      return `${n} result${n === 1 ? '' : 's'} for ${own ? 'SMOKE_SEARCH_QUERY' : "the book's name"}`;
+    });
+
+    /** get_page in every format. With a marker, each must be non-empty and contain it. */
+    const readFormats = async (label, pageId, marker) => {
+      let rawChars = 0;
+      for (const format of FORMATS) {
+        await check(`${label} ${format}`, async () => {
+          const page = await call('get_page', { id: pageId, format });
+          ensure(page?.id === pageId, `returned page ${page?.id}, expected ${pageId}`);
+          ensure(page.content_format === format, `content_format is ${page.content_format}`);
+          ensure(typeof page.content === 'string', 'the response has no content');
+          const chars = page.content_total_chars ?? page.content.length;
+          if (format === 'raw') rawChars = chars;
+          const hint = format === 'markdown'
+            ? '; Markdown of an HTML page needs the API role to have Export Content'
+            : '';
+          if (marker) {
+            ensure(chars > 0, `content is empty${hint}`);
+            ensure(page.content.includes(marker), `content lacks the text the page was saved with${hint}`);
+          } else if (chars === 0 && rawChars > 0 && format !== 'html') {
+            throw new Error(`content is empty although the page has stored HTML${hint}`);
+          }
+          return `page ${pageId}: ${chars} chars${page.content_truncated ? ', first part read' : ''}`;
+        });
+      }
+    };
+
+    if (firstPage) await readFormats('get_page', firstPage.id, null);
+    else record('SKIP', 'get_page', 'the sandbox book has no pages to read');
+
+    if (!config.write) {
+      record('SKIP', 'write checks', 'set SMOKE_WRITE=1, with BOOKSTACK_ENABLE_WRITE=true, to run them');
+      return;
+    }
+    const missing = WRITE_CHECK_TOOLS.filter(name => !listed.has(name));
+    if (missing.length) {
+      record('FAIL', 'write checks', `not run; the server does not list ${missing.join(', ')}`);
+      return;
+    }
+
+    // Write checks. Only IDs confirmed as this run's own content are recorded in
+    // `created`; the finally below deletes those and nothing else.
+    const hex = randomBytes(4).toString('hex');
+    const marker = `smokemarker${hex}`;
+    const before = `smokebefore${hex}`;
+    const after = `smokeafter${hex}`;
+    const pageName = `MCP smoke test ${runId}`;
+    const created = { page: 0, attachment: 0, comment: 0 };
+
+    /**
+     * Reads page `id` back with get_page and lists why it is not the page this run
+     * saved: empty when it is. The run ID and marker are random, so only this run's
+     * page carries them.
+     */
+    const notOwnPage = async (id, { withMarker }) => {
+      const page = await call('get_page', { id, format: 'raw' });
+      if (page?.id !== id) return [`get_page returned page ${page?.id}`];
+      const problems = [];
+      if (page.book_id !== bookId) problems.push(`it is in book ${page.book_id}`);
+      if (page.name !== pageName) problems.push('it has another name');
+      const tagged = Array.isArray(page.tags) && page.tags.some(tag => tag?.name === TAG && tag?.value === runId);
+      if (!tagged) problems.push(`it has no ${TAG}=${runId} tag`);
+      if (withMarker && !(typeof page.content === 'string' && page.content.includes(marker))) {
+        problems.push('its content lacks the text this run saved');
+      }
+      return problems;
+    };
+
+    try {
+      const createStatus = await check('create_page', async () => {
+        const receipt = await call('create_page', {
+          book_id: bookId,
+          name: pageName,
+          html: `<p>Smoke test page ${marker}, created by scripts/smoke-live.mjs and deleted when the run ends.</p>\n` +
+            `<p>Replace target: ${before}</p>`,
+          tags: [{ name: TAG, value: runId }],
+          include_content: false,
+          changelog: 'MCP smoke test'
+        });
+        ensure(Number.isInteger(receipt?.id) && receipt.id > 0, 'the receipt has no page ID');
+        ensure(receipt.book_id === bookId, `the receipt says the page was saved in book ${receipt.book_id}`);
+        const problems = await notOwnPage(receipt.id, { withMarker: true });
+        ensure(problems.length === 0, `page ${receipt.id} is not the page this run saved: ${problems.join('; ')}`);
+        created.page = receipt.id;
+        return `page ${receipt.id}, editor ${receipt.editor ?? '?'}, revision ${receipt.revision_count ?? '?'}`;
+      });
+      // Unconfirmed, a page may still have been saved; the summary says how to find it.
+      pageMayExist = !created.page;
+      if (createStatus !== 'PASS') {
+        record('SKIP', 'other write checks', 'no page confirmed as this run\'s, so nothing else is written or deleted');
+        return;
+      }
+      const pageId = created.page;
+
+      await readFormats('read back', pageId, marker);
+
+      await check('replace_in_page', async () => {
+        const result = await call('replace_in_page', { id: pageId, old_text: before, new_text: after, changelog: 'MCP smoke test edit' });
+        ensure(result?.replaced === true, 'replaced is not true');
+        ensure(result.format === 'html', `edited the ${result.format} source of an HTML page`);
+        const page = await call('get_page', { id: pageId, format: 'raw' });
+        ensure(page.content.includes(after) && !page.content.includes(before), 'the stored HTML does not show the edit');
+        return `revision ${result.revision_count ?? '?'}${result.warning ? `; ${result.warning}` : ''}`;
+      });
+
+      await check('update_page tags', async () => {
+        const tags = [{ name: TAG, value: runId }, { name: `${TAG}-step`, value: 'tags-updated' }];
+        const receipt = await call('update_page', { id: pageId, tags, include_content: false });
+        const saved = (Array.isArray(receipt?.tags) ? receipt.tags : []).map(tag => `${tag.name}=${tag.value}`);
+        ensure(tags.every(tag => saved.includes(`${tag.name}=${tag.value}`)), `tags after the update: ${saved.join(', ') || 'none'}`);
+        const page = await call('get_page', { id: pageId, format: 'raw' });
+        ensure(page.content.includes(after), 'the page content changed when only tags were sent');
+        return `${saved.length} tags saved; content kept`;
+      });
+
+      // An attachment or comment is recorded for deletion only once the confirmed
+      // page's listing shows its ID with what this run sent. One that cannot be
+      // confirmed stays on the test page.
+      await check('create_attachment', async () => {
+        const name = `MCP smoke link ${runId}`;
+        const attachment = await call('create_attachment', { name, uploaded_to: pageId, link: 'https://example.com/' });
+        ensure(Number.isInteger(attachment?.id) && attachment.id > 0, 'the response has no attachment ID');
+        const list = await call('get_attachments', { filter: { uploaded_to: pageId }, count: 50 });
+        ensure(Array.isArray(list?.data), 'get_attachments returned no list');
+        const entry = list.data.find(item => item?.id === attachment.id && item.uploaded_to === pageId);
+        ensure(entry, `get_attachments does not list attachment ${attachment.id} on page ${pageId}`);
+        ensure(entry.name === name, `attachment ${attachment.id} on page ${pageId} does not have the name this run gave it`);
+        created.attachment = attachment.id;
+        return `link attachment ${attachment.id}, listed on the page`;
+      });
+
+      if (!listed.has('create_comment')) {
+        record('SKIP', 'create_comment', 'the server does not list comment tools');
+      } else {
+        await check('create_comment', async () => {
+          // BookStack before v25.11 has no comments API and answers 404 to the list.
+          // Once the list works, a 404 from create_comment is a failure, not a skip.
+          try {
+            await call('get_comments', { page_id: pageId, count: 1 });
+          } catch (error) {
+            if (error instanceof ToolError && /HTTP 404/.test(error.text)) {
+              return new Skip('get_comments answered HTTP 404: no comments API here (needs BookStack v25.11+)');
+            }
+            throw error;
+          }
+          const body = `MCP smoke test comment ${runId}`;
+          const comment = await call('create_comment', { page_id: pageId, html: `<p>${body}</p>` });
+          ensure(Number.isInteger(comment?.id) && comment.id > 0, 'the response has no comment ID');
+          const list = await call('get_comments', { page_id: pageId });
+          ensure(Array.isArray(list?.data), 'get_comments returned no list');
+          ensure(list.data.some(item => item?.id === comment.id && item.commentable_id === pageId),
+            `get_comments does not list comment ${comment.id} on page ${pageId}`);
+          // The listing has no body, so read the comment itself.
+          const saved = await call('get_comment', { id: comment.id });
+          ensure(saved?.id === comment.id && typeof saved.html === 'string' && saved.html.includes(body),
+            `comment ${comment.id} does not hold the text this run posted`);
+          created.comment = comment.id;
+          return `comment ${comment.id}, listed on the page`;
+        });
+      }
+    } finally {
+      // Clean up in reverse order. Each delete is a check of its own.
+      const remove = async (kind, tool, id) => {
+        const status = await check(tool, async () => {
+          await call(tool, { id });
+          return `${kind} ${id} deleted`;
+        });
+        if (status === 'FAIL') leftovers.push(`${kind} ${id}`);
+      };
+      if (created.comment) await remove('comment', 'delete_comment', created.comment);
+      if (created.attachment) await remove('attachment', 'delete_attachment', created.attachment);
+      if (created.page) {
+        const id = created.page;
+        const status = await check('delete_page', async () => {
+          // Checked again just before the delete: still this run's page.
+          const problems = await notOwnPage(id, { withMarker: false });
+          if (problems.length) {
+            throw new Error(`page ${id} was not deleted: it no longer reads as this run's page (${problems.join('; ')})`);
+          }
+          await call('delete_page', { id });
+          try {
+            await call('get_page', { id, format: 'raw' });
+          } catch (error) {
+            if (error instanceof ToolError && /HTTP 404/.test(error.text)) return `page ${id} moved to the recycle bin`;
+            throw new Error(`deleted, but reading it back to confirm failed: ${error instanceof Error ? error.message : error}`);
+          }
+          throw new Error(`page ${id} can still be read after delete_page`);
+        });
+        if (status === 'FAIL') leftovers.push(`page ${id} in book ${bookId}`);
+      }
+    }
+  };
+
+  try {
+    await runChecks();
+  } finally {
+    await client.close().catch(() => {});
+  }
+
+  const count = status => rows.filter(row => row.status === status).length;
+  const failed = count('FAIL');
+  console.log(`\n${count('PASS')} passed, ${failed} failed, ${count('SKIP')} skipped.`);
+  if (leftovers.length) {
+    console.log(`Not deleted, remove by hand: ${leftovers.join('; ')}.`);
+  }
+  if (pageMayExist) {
+    console.log('No page was confirmed as this run\'s, so nothing else was written or deleted. ' +
+      `If BookStack saved one, search for [${TAG}=${runId}] and delete it by hand.`);
+  }
+  if (failed) printServerLog();
+  return failed ? 1 : 0;
+}
+
+main().then(code => {
+  process.exitCode = code;
+}, error => {
+  console.error(`Smoke test stopped unexpectedly: ${redact(error instanceof Error ? error.stack ?? error.message : error)}`);
+  process.exitCode = 1;
+});
