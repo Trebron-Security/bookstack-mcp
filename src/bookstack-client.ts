@@ -74,6 +74,15 @@ function readEditableSource(page: any): { field: 'markdown' | 'html'; content: s
 
 const DEFAULT_CONTENT_LIMIT = 50000;
 
+/** Largest file, decoded, that get_attachment returns with include_content: true.
+ * Base64 makes it a third larger again in the response. */
+export const MAX_ATTACHMENT_CONTENT_BYTES = 1024 * 1024;
+
+/** Rounded up, so a file just over a limit never reads as equal to it. */
+function formatMiB(bytes: number): string {
+  return `${Math.ceil(bytes / (1024 * 1024) * 100) / 100} MiB`;
+}
+
 /** Character-range slicing so very large page content can be paginated. */
 function sliceContent(content: string, options?: { offset?: number; limit?: number }) {
   const offset = Math.max(0, options?.offset ?? 0);
@@ -1338,13 +1347,38 @@ export class BookStackClient {
     };
   }
 
-  async getAttachment(id: number): Promise<any> {
+  /**
+   * BookStack's attachment read puts the link URL in `content` for a link attachment
+   * and the whole file, base64-encoded, for a file attachment. The file is left out
+   * unless asked for, because a large one floods the caller's context; a link's URL
+   * is returned as `link`, the name create_attachment and update_attachment use.
+   */
+  async getAttachment(id: number, options?: { includeContent?: boolean }): Promise<any> {
     const response = await this.client.get(`/attachments/${id}`);
-    const attachment = response.data;
-    return {
+    const { content, ...attachment } = response.data ?? {};
+    const result: Record<string, any> = {
       ...attachment,
       download_url: `${this.baseUrl}/attachments/${attachment.id}`
     };
+    if (typeof content !== 'string') return result;
+    if (attachment.external) {
+      result.link = content;
+      return result;
+    }
+    const size = Buffer.byteLength(content, 'base64');
+    result.size_bytes = size;
+    if (options?.includeContent) {
+      if (size > MAX_ATTACHMENT_CONTENT_BYTES) {
+        throw new PublicError(
+          `Attachment ${attachment.id ?? id} is ${formatMiB(size)} (${size} bytes); include_content returns files ` +
+          `up to ${formatMiB(MAX_ATTACHMENT_CONTENT_BYTES)} (${MAX_ATTACHMENT_CONTENT_BYTES} bytes). ` +
+          `Call get_attachment without include_content for its details and download_url.`
+        );
+      }
+      result.content = content;
+      result.content_encoding = 'base64';
+    }
+    return result;
   }
 
   async createAttachment(data: {
