@@ -78,9 +78,10 @@ export function registerPrompts(server: McpServer): void {
     async ({ days }) =>
       userMessage(
         `Summarize what changed in the BookStack wiki in the last ${days || "30"} days using ` +
-          `get_recent_changes. Group the changes by book (and note the type — page, chapter, ` +
-          `book), and include a link to each changed item. Highlight anything that looks ` +
-          `significant.`
+          `get_recent_changes. Group the changes by book: pages and chapters carry book_id and ` +
+          `their url holds the book's slug; call get_book only when you need a book's name. ` +
+          `Note each item's type (page, chapter, book), include a link to each changed item ` +
+          `and highlight anything that looks significant.`
       )
   );
 }
