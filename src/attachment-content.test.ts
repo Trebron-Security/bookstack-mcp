@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { waitFor } from './test-support/http-server.js';
 
 // BookStack's attachment read returns a file attachment's whole file, base64-encoded,
 // as `content`, and a link attachment's URL in the same field. get_attachment leaves
@@ -179,7 +180,10 @@ test('get_attachment returns details without file content unless asked, and caps
     assert.equal(listed.pathname, '/api/attachments');
     assert.equal(listed.searchParams.get('filter[id]'), String(HUGE_ID));
     assert.equal(requests.length, sinceHuge + 2);
-    await new Promise(resolve => setTimeout(resolve, 100));
+    // The mock sees the connection close only once the abort reaches it, which a loaded host
+    // can delay past any fixed sleep. 'close' also follows a complete send, so wait for it and
+    // then check which of the two it was.
+    await waitFor(() => huge.closed, { what: 'the attachment read to be closed' });
     assert.equal(huge.finished, false, 'the whole file was sent');
     assert.equal(huge.closed, true, 'the server is still reading the file');
     assert.ok(huge.sent < 8 * MIB, `${huge.sent} bytes of the file were sent before the read stopped`);
