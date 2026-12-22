@@ -89,7 +89,7 @@ Pass this to `search_content`. For pages in a known book, use `search_pages`:
 
 For author filters, BookStack expects a **user slug** or `me`, not a numeric user ID: `"{created_by:jane-doe}"`, `"{updated_by:me}"`, or `"{owned_by:jane-doe}"`. Use `find_users` if your account can access user lookup; otherwise obtain the slug from an administrator. Numeric author filters are rejected to avoid misleading results. `me` refers to the effective BookStack token account, which may be shared by many connector users.
 
-List pagination and content pagination are separate. To continue a result list, advance `offset` by the number of returned entries until the list is exhausted. A search/list response is a preview, not the complete page body.
+List pagination and content pagination are separate. To continue a list (`get_books`, `get_pages` and the other list tools), advance `offset` by the number of returned entries until the list is exhausted. To continue a search, advance `offset` by `count`, the number you asked for, and stop when fewer than `count` results come back; if a search response has a `note`, use the `offset` it gives. On BookStack before v25.11 a search can return more than `count` results, and advancing by the number returned would skip some (see [Search paging before BookStack v25.11](#search-paging-before-bookstack-v2511)). A search/list response is a preview, not the complete page body.
 
 ### Search within a book
 
