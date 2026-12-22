@@ -38,11 +38,47 @@ const attachments: Record<string, any> = {
   '/api/attachments/13': record(13, 'three.txt', false, Buffer.from('abc').toString('base64'))
 };
 
+// A file far larger than include_content returns, which BookStack streams in full inside
+// its read. `huge` records how much of it the mock sent before the server stopped reading.
+const HUGE_ID = 5;
+const HUGE_BASE64_CHARS = 32 * MIB;
+const huge = { sent: 0, finished: false, closed: false };
+const hugeListing = {
+  id: HUGE_ID, name: 'huge.bin', extension: 'bin', uploaded_to: 42, external: false, order: HUGE_ID,
+  created_at: '2026-12-01T00:00:00.000000Z', updated_at: '2026-12-02T00:00:00.000000Z', created_by: 3, updated_by: 3
+};
+
+function streamHugeAttachment(res: import('node:http').ServerResponse) {
+  const split = 'CONTENT_SPLIT';
+  const [head, tail] = JSON.stringify(record(HUGE_ID, 'huge.bin', false, split)).split(split);
+  const chunk = 'A'.repeat(64 * 1024);
+  res.on('error', () => {});
+  res.on('close', () => { huge.closed = true; });
+  res.writeHead(200, { 'Content-Type': 'application/json' });
+  res.write(head);
+  const pump = () => {
+    while (huge.sent < HUGE_BASE64_CHARS) {
+      if (res.destroyed) return;
+      huge.sent += chunk.length;
+      if (!res.write(chunk)) { res.once('drain', pump); return; }
+    }
+    res.end(tail, () => { huge.finished = true; });
+  };
+  pump();
+}
+
 test('get_attachment returns details without file content unless asked, and caps content size', async () => {
   const requests: string[] = [];
   const api = createServer((req, res) => {
     requests.push(req.url!);
+    const url = new URL(req.url!, 'http://bookstack.test');
+    if (url.pathname === `/api/attachments/${HUGE_ID}`) return streamHugeAttachment(res);
     res.setHeader('Content-Type', 'application/json');
+    if (url.pathname === '/api/attachments') {
+      const listed = url.searchParams.get('filter[id]') === String(HUGE_ID) ? [hugeListing] : [];
+      res.end(JSON.stringify({ data: listed, total: listed.length }));
+      return;
+    }
     const body = attachments[req.url!];
     if (body) res.end(JSON.stringify(body));
     else res.writeHead(404).end('{}');
@@ -127,6 +163,35 @@ test('get_attachment returns details without file content unless asked, and caps
     for (const [id, size] of [[10, 0], [11, 1], [12, 2], [13, 3]]) {
       assert.equal((await get({ id })).json.size_bytes, size, `attachment ${id}`);
     }
+
+    // A file far over the limit is not downloaded: the read is cut off a little past what a
+    // 1 MiB file needs, and the details come from the attachment list instead.
+    const sinceHuge = requests.length;
+    const large = await get({ id: HUGE_ID });
+    assert.deepEqual(large.json, {
+      ...hugeListing,
+      download_url: `http://127.0.0.1:${port}/attachments/${HUGE_ID}`,
+      size_note: 'Larger than 1 MiB (1048576 bytes), so the file was not downloaded and its exact size is not known.'
+    });
+    const [read, listing] = requests.slice(sinceHuge);
+    assert.equal(read, `/api/attachments/${HUGE_ID}`);
+    const listed = new URL(listing, 'http://bookstack.test');
+    assert.equal(listed.pathname, '/api/attachments');
+    assert.equal(listed.searchParams.get('filter[id]'), String(HUGE_ID));
+    assert.equal(requests.length, sinceHuge + 2);
+    await new Promise(resolve => setTimeout(resolve, 100));
+    assert.equal(huge.finished, false, 'the whole file was sent');
+    assert.equal(huge.closed, true, 'the server is still reading the file');
+    assert.ok(huge.sent < 8 * MIB, `${huge.sent} bytes of the file were sent before the read stopped`);
+
+    // With include_content it is refused without the exact size and without the list read.
+    huge.sent = 0;
+    huge.closed = false;
+    const sinceRefusal = requests.length;
+    const hugeRefused = await call({ id: HUGE_ID, include_content: true });
+    assert.equal(hugeRefused.isError, true);
+    assert.match((hugeRefused.content as any[])[0].text, /Attachment 5 is larger than 1 MiB \(1048576 bytes\); include_content returns files up to that size/);
+    assert.deepEqual(requests.slice(sinceRefusal), [`/api/attachments/${HUGE_ID}`]);
 
     // IDs must be whole numbers; a bad one never reaches BookStack.
     const before = requests.length;

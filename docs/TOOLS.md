@@ -32,7 +32,7 @@ These 24 tools are registered in read-only mode. BookStack permissions can still
 | `get_pages` / `get_page` | List by book/chapter; read one in a selected format with content pagination |
 | `get_chapters` / `get_chapter` | List chapters, optionally by `book_id`; read one by `id` |
 | `get_shelves` / `get_shelf` | List shelves; read a shelf and its books |
-| `get_attachments` / `get_attachment` | List files/links; get details and a `download_url`: `link` for links, `size_bytes` for files. File content only with `include_content: true`, up to 1 MiB ([details](#read-an-attachment)) |
+| `get_attachments` / `get_attachment` | List files/links; get details and a `download_url`: `link` for links, `size_bytes` for files (`size_note` instead for files too large to read). File content only with `include_content: true`, up to 1 MiB ([details](#read-an-attachment)) |
 | `get_comments` / `get_comment` | List, optionally by `page_id`; read a comment (BookStack v25.11+) |
 | `get_revisions` / `get_revision` | List page revisions, optionally by `page_id`; read one in a selected format (BookStack v26.12+) |
 | `get_revision_changes` | HTML diff of a revision against the one before it (v26.12+) |
@@ -210,11 +210,13 @@ HTTP URL sources require `BOOKSTACK_IMAGE_ALLOWED_HOSTS=images.example.com` (inc
 
 `get_attachment` with `{"id": 7}` returns the attachment's details: `name`, `extension`, `uploaded_to` (the page ID), `external`, `order`, `created_by` and `updated_by`, timestamps, BookStack's `links.html` and `links.markdown` snippets, and `download_url`. A link attachment (`external: true`) adds `link`, its URL. A file attachment adds `size_bytes`, the size of the file.
 
-To read the file itself, pass `{"id": 7, "include_content": true}`. The response adds `content`, the file base64-encoded, and `content_encoding: "base64"`. A file over 1 MiB is refused with an error giving its size; use `download_url` in a browser for those. Link attachments have no file content, so the option changes nothing for them.
+A file too large to read is different. BookStack's API has no details-only read: its attachment read carries the whole file, base64-encoded, whether or not you want it. So the server stops reading a response once it is larger than a 1 MiB file needs (about 1.4 MB), rather than downloading every large file it is asked about. For such a file the details come from BookStack's attachment list instead: `size_bytes` and `links` are missing, `created_by` and `updated_by` are user IDs, and `size_note` says the file is larger than 1 MiB. A file only slightly over 1 MiB still fits and gets `size_bytes`.
+
+To read the file itself, pass `{"id": 7, "include_content": true}`. The response adds `content`, the file base64-encoded, and `content_encoding: "base64"`. A file over 1 MiB is refused with an error giving its size, or saying it is larger than 1 MiB when it was too large to read; use `download_url` in a browser for those. Link attachments have no file content, so the option changes nothing for them.
 
 **Changed default.** Earlier versions returned BookStack's whole record: `content` held the entire file for a file attachment, and the URL for a link attachment. To get a file's content now, pass `include_content: true`. A link's URL is in `link`, not `content`.
 
-BookStack's API has no details-only read, so the server still receives the whole file from BookStack; it just does not pass it on. `download_url` is a BookStack web address and may require a browser login.
+Without `include_content` the server still receives a file of up to 1 MiB from BookStack, and the first 1.4 MB or so of a larger one; it just does not pass them on. `download_url` is a BookStack web address and may require a browser login.
 
 ## Attach a file
 
