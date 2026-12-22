@@ -48,7 +48,7 @@ To test compiled code with an MCP client, configure its command as `node`, argum
 
 ### Live smoke test
 
-The automated suite only talks to mock services. Before deploying a build, `scripts/smoke-live.mjs` checks this checkout against a real BookStack, which should be a disposable wiki or a sandbox book on one. It starts `src/index.ts` with tsx over stdio using your environment, connects with the MCP SDK client, runs the checks below and prints a pass/fail table. It exits 1 if any check failed, and 2 without starting the server if the environment is incomplete.
+The automated suite only talks to mock services. Before deploying a build, `scripts/smoke-live.mjs` checks this checkout against a real BookStack. As for any manual testing, use a disposable wiki rather than a production one (see [SECURITY.md](SECURITY.md)); the script works only inside one sandbox book there. It starts `src/index.ts` with tsx over stdio using your environment, connects with the MCP SDK client, runs the checks below and prints a pass/fail table. It exits 1 if any check failed, and 2 without starting the server if the environment is incomplete.
 
 Create a sandbox book first: the script will not run without its ID. For the read checks only:
 
@@ -66,7 +66,7 @@ In PowerShell, set the variable first: `$env:SMOKE_BOOK_ID = '12'; node --env-fi
 | `SMOKE_SEARCH_QUERY` | Search for this instead of the book's name |
 | `BOOKSTACK_ENABLE_WRITE` | As for the server. `tools/list` must show the write tools exactly when it is `true` |
 
-The server always runs in stdio token mode: the script sets `MCP_TRANSPORT=stdio` and `MCP_OAUTH_ENABLE=false` and drops the account-mapping file variables. To test the credentials a deployment writes with, such as `BOOKSTACK_WRITE_TOKEN_ID`, pass that pair as `BOOKSTACK_TOKEN_ID` and `BOOKSTACK_TOKEN_SECRET`.
+The server always runs in stdio token mode: the script sets `MCP_TRANSPORT=stdio` and `MCP_OAUTH_ENABLE=false` and drops the account-mapping file variables. To check that a deployment's writer role has what the write checks need, give a separate API user on the disposable wiki the same role permissions and pass its token pair as `BOOKSTACK_TOKEN_ID` and `BOOKSTACK_TOKEN_SECRET`. Don't copy a production deployment's tokens, such as the `BOOKSTACK_WRITE_TOKEN_ID` pair, into a local `.env`.
 
 **Read checks:** `tools/list` (every read tool on this branch; write tools only when enabled), `get_book` on the sandbox book, `get_pages` filtered to it, `search_content` for the book's name, and `get_page` in each format on the first page in the book, if it has one. Markdown of an HTML page comes from BookStack's export, so the API role needs **Export Content**.
 
