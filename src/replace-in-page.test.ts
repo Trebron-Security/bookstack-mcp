@@ -37,6 +37,14 @@ function seedPages(): Record<number, MockPage> {
     // Created through the API with markdown by an account that cannot change editors:
     // BookStack stores editor "wysiwyg" but keeps the Markdown source (seen live).
     14: base(14, { editor: 'wysiwyg', markdown: '## API page\n\nBody', raw_html: '<h2 id="bkmrk-api-page">API page</h2>\n<p id="bkmrk-body">Body</p>' }),
+    // The reverse: html saved to a Markdown page by an account that cannot change
+    // editors. BookStack clears markdown but leaves editor "markdown".
+    15: base(15, { editor: 'markdown', raw_html: '<p id="bkmrk-a">Saved as HTML</p>\n<p id="bkmrk-b">Second</p>', html: '<p id="bkmrk-a">Saved as HTML</p>\n<p id="bkmrk-b">Second</p>' }),
+    // Genuinely empty Markdown pages, with and without raw_html in the response.
+    16: base(16, { editor: 'markdown', raw_html: '' }),
+    17: base(17, { editor: 'markdown' }),
+    // HTML source on a Markdown-editor page from a BookStack without raw_html.
+    18: base(18, { editor: 'markdown', html: '<p>Old BookStack HTML</p>' }),
   };
 }
 
@@ -159,6 +167,26 @@ test('replace_in_page edits one exact occurrence and preserves everything else',
       const result = await ok({ id: 14, old_text: 'Body', new_text: 'Body text' });
       assert.equal(result.format, 'markdown');
       assert.deepEqual(lastWrite().body, { markdown: '## API page\n\nBody text' });
+    });
+
+    await t.test('HTML source wins over a markdown editor value once the stored markdown is empty', async () => {
+      const result = await ok({ id: 15, old_text: 'Saved as HTML', new_text: 'Saved as HTML, edited' });
+      assert.equal(result.format, 'html');
+      assert.deepEqual(lastWrite(), { id: 15, body: { html: '<p id="bkmrk-a">Saved as HTML, edited</p>\n<p id="bkmrk-b">Second</p>' } });
+      // The editor column is unchanged, so later edits must keep finding the HTML.
+      assert.equal(pages[15].editor, 'markdown');
+      const batch = await ok({ id: 15, edits: [{ old_text: 'Second', new_text: 'Second, edited' }] });
+      assert.equal(batch.format, 'html');
+      assert.deepEqual(lastWrite().body, { html: '<p id="bkmrk-a">Saved as HTML, edited</p>\n<p id="bkmrk-b">Second, edited</p>' });
+    });
+
+    await t.test('an empty Markdown page still reports not found and writes nothing', async () => {
+      await fails({ id: 16, old_text: 'Anything', new_text: 'x' }, /not found/);
+      await fails({ id: 17, old_text: 'Anything', new_text: 'x' }, /not found/);
+    });
+
+    await t.test('HTML source on a Markdown-editor page without raw_html is refused, not reported missing', async () => {
+      await fails({ id: 18, old_text: 'Old', new_text: 'New' }, /raw_html/);
     });
 
     await t.test('HTML page without raw_html is refused rather than saving rendered html', async () => {

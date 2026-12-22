@@ -55,14 +55,21 @@ async function withPageEditLock<T>(key: string, fn: () => Promise<T>): Promise<T
 
 /** The stored source an edit must be applied to, and the update field it saves through. */
 function readEditableSource(page: any): { field: 'markdown' | 'html'; content: string } {
-  // Stored Markdown is the source whenever it is present: BookStack clears it on any
-  // HTML save, so non-empty markdown means the last save was Markdown. The editor
-  // column alone is not enough. A page created through the API with markdown by an
-  // account without the "change editor" permission keeps editor "wysiwyg" while
-  // its source is Markdown, and saving html there would discard that source.
-  const isMarkdown = page?.editor === 'markdown' || (typeof page?.markdown === 'string' && page.markdown !== '');
-  if (isMarkdown) {
-    return { field: 'markdown', content: typeof page.markdown === 'string' ? page.markdown : '' };
+  // The stored markdown decides the source, not the editor column. BookStack keeps
+  // markdown only when a save had non-empty markdown, and clears it on every HTML
+  // save, so non-empty markdown means the source is Markdown and empty markdown
+  // means it is HTML. The editor column only changes for accounts with the "change
+  // editor" permission, so an API save by any other account leaves it behind:
+  // "wysiwyg" on a page now holding Markdown (saving html would discard that
+  // source), or "markdown" on a page now holding HTML (its markdown is empty, so
+  // only raw_html can match).
+  const markdown = typeof page?.markdown === 'string' ? page.markdown : '';
+  if (markdown !== '') {
+    return { field: 'markdown', content: markdown };
+  }
+  if (page?.editor === 'markdown' && !page?.raw_html && !page?.html) {
+    // An empty Markdown page. Nothing can match, and no edit may save it as HTML.
+    return { field: 'markdown', content: '' };
   }
   if (typeof page?.raw_html !== 'string') {
     // Rendered html has includes resolved and content filtering applied; saving it
@@ -968,8 +975,9 @@ export class BookStackClient {
    * Replace exactly one literal occurrence of oldText in a page's stored source.
    *
    * Reads /pages/{id} directly rather than through getPage(), which can substitute
-   * an HTML-to-Markdown export and paginates. Markdown pages are edited and saved as
-   * markdown; HTML-editor pages as their stored raw_html, never the rendered html.
+   * an HTML-to-Markdown export and paginates. Pages with stored Markdown are edited
+   * and saved as markdown; others as their stored raw_html, never the rendered html,
+   * whatever the editor column says (see readEditableSource).
    * Only the source and an optional changelog are sent, so name, tags, template
    * status and location are untouched.
    *
