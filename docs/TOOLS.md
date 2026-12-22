@@ -42,7 +42,7 @@ These 24 tools are registered in read-only mode. BookStack permissions can still
 | `export_page` / `export_book` / `export_chapter` | Export by `id` and `format` |
 | `get_recent_changes` | Recently updated content; `type`, `days`, `limit` |
 
-Most list tools default to `offset: 0`, `count: 50`, with count capped at 500 where specified by the schema. The two search tools return 20 results by default and up to 500 per call ([details](#search-within-a-book)). `get_recent_changes` defaults to 30 days and 20 results, with a maximum limit of 100. `sort` and `filter` use the underlying BookStack API syntax; check your instance's `/api/docs` for supported fields.
+Most list tools default to `offset: 0`, `count: 50`, with count capped at 500 where specified by the schema. The two search tools return 20 results by default and up to 500 per call, or up to that many of each content type on BookStack before v25.11 ([details](#search-within-a-book), [older versions](#search-paging-before-bookstack-v2511)). `get_recent_changes` defaults to 30 days and 20 results, with a maximum limit of 100. `sort` and `filter` use the underlying BookStack API syntax; check your instance's `/api/docs` for supported fields.
 
 ## Write tools
 
@@ -98,15 +98,23 @@ Pass `book_id` to `search_pages` for pages, or to `search_content` for pages and
 {"query": "deployment {book_id:12}", "count": 10}
 ```
 
-BookStack's search API has no book filter: it ignores a `{book_id:...}` term and searches the whole wiki. So the server takes the term out of the query, reads BookStack's ranked results for the whole wiki 100 at a time, and keeps the ones in that book, stopping once it has enough or after the top 500. The response says this was done in `book_filter`, placed ahead of the results, for example `"book_filter": {"book_id": 12, "scanned": 200}`. Its `search_query` is the query without the term.
+BookStack's search API has no book filter: it ignores a `{book_id:...}` term and searches the whole wiki. So the server takes the term out of the query, reads BookStack's ranked results for the whole wiki 100 at a time, and keeps the ones in that book, stopping once it has enough or after checking 500. The response says this was done in `book_filter`, placed ahead of the results, for example `"book_filter": {"book_id": 12, "scanned": 200}`. Its `search_query` is the query without the term.
 
 - `scanned` is how many results from the whole wiki were checked. Every returned result is in the book.
-- `truncated: true`, with a `note`, means the top 500 were checked without finding enough results in the book, so matches there that rank lower may be missing. Add more specific search terms rather than paging further.
+- `truncated: true`, with a `note`, means 500 results were checked without finding enough results in the book, so matches there that rank lower may be missing. Add more specific search terms rather than paging further.
 - `offset` counts results within the book.
 - A `book_id` and a `{book_id:...}` term naming different books, an excluded book (`-{book_id:12}`), and `type` `book` or `bookshelf` with a book filter are refused with an error.
 - A `{book_id:...}` inside a quoted phrase or a `[tag]` is part of that phrase or tag, and is left alone.
 
-BookStack returns at most 100 search results per request and pages them with a page number. The server translates `count` and `offset` into those pages. When `offset` is a multiple of `count` and `count` is 100 or less, that is one request. Other windows, up to 500 results, take one request per 100 results they span.
+BookStack returns at most 100 search results per request and pages them with a page number. The server translates `count` and `offset` into those pages. When `offset` is a multiple of `count` and `count` is 100 or less, that is one request. Other windows, up to 500 results, take one request per 100 results they span. Queries are limited to 2,000 characters.
+
+#### Search paging before BookStack v25.11
+
+BookStack before v25.11 searches each content type separately, pages each type's results on its own, and merges the pages. On those versions, a search that can match more than one type, such as `search_content` without `type`, returns up to `count` results **of each type** for the same `count` and `offset`, ranked within the response. When a response holds more than `count` results, a `note` ahead of the results says so and gives the next `offset`. Continue with `offset` plus `count`, not plus the number of results returned, or results are skipped.
+
+- `search_pages`, and `search_content` with a `type`, search one type and page the same way on every version.
+- The server tells the two ways apart from BookStack's responses. On any version, a window that starts after BookStack's first 100 results, is not a single BookStack page and holds more than one type can take one extra one-result request to tell.
+- A book filter checks at most 500 results on every version. On older versions, those are the highest-ranked pages and chapters taken from each type's results.
 
 ### Read a large page
 
