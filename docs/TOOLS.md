@@ -32,7 +32,7 @@ These 24 tools are registered in read-only mode. BookStack permissions can still
 | `get_pages` / `get_page` | List by book/chapter; read one in a selected format with content pagination, or its metadata only with `include_content: false` |
 | `get_chapters` / `get_chapter` | List chapters, optionally by `book_id`; read one by `id` |
 | `get_shelves` / `get_shelf` | List shelves; read a shelf and its books |
-| `get_attachments` / `get_attachment` | List files/links; get metadata and a `download_url` |
+| `get_attachments` / `get_attachment` | List files/links; get details and a `download_url`: `link` for links, `size_bytes` for files. File content only with `include_content: true`, up to 1 MiB ([details](#read-an-attachment)) |
 | `get_comments` / `get_comment` | List, optionally by `page_id`; read a comment (BookStack v25.11+) |
 | `get_revisions` / `get_revision` | List page revisions, optionally by `page_id`; read one in a selected format (BookStack v26.12+) |
 | `get_revision_changes` | HTML diff of a revision against the one before it (v26.12+) |
@@ -223,10 +223,20 @@ HTTP URL sources require `BOOKSTACK_IMAGE_ALLOWED_HOSTS=images.example.com` (inc
 
 - **Export:** pass `{"id": 42, "format": "pdf"}` to `export_page`, or use `html`, `markdown`, `plaintext`, or `zip`. Text formats return content; PDF/ZIP return BookStack web download URLs, which may require a separate browser login. A URL is not a downloaded local file.
 - **Link attachment:** `create_attachment` takes `name`, `uploaded_to`, and `link`. File attachments already in BookStack can be listed/read, but this create tool adds URLs rather than uploading file bytes.
-- **File attachment:** see [Attach a file](#attach-a-file).
+- **File attachment:** see [Attach a file](#attach-a-file). To read one, see [Read an attachment](#read-an-attachment).
 - **Comment:** `create_comment` takes `page_id` and `html`; use `parent_id` to reply. `update_comment` can change `html` or set `archived` to `true`/`false`. These endpoints require BookStack v25.11+.
 - **Page history:** list revisions with `get_revisions` (`{"page_id": 42, "sort": "-id"}` for newest first), then pass a revision's `id`, not its `revision_number`, to `get_revision`, `get_revision_changes`, or `restore_revision`. Restoring replaces the page's current name and content. These endpoints require BookStack v26.12+ and permission to view revisions.
 - **Recovery:** get the **deletion ID** from `get_recycle_bin`, then call `restore_deleted` with `{"deletion_id": 123}`. This is not the original page/book/chapter ID. `permanently_delete` uses the same deletion ID and is irreversible. Do not assume attachments, images, or comments have the same recovery path as pages.
+
+## Read an attachment
+
+`get_attachment` with `{"id": 7}` returns the attachment's details: `name`, `extension`, `uploaded_to` (the page ID), `external`, `order`, `created_by` and `updated_by`, timestamps, BookStack's `links.html` and `links.markdown` snippets, and `download_url`. A link attachment (`external: true`) adds `link`, its URL. A file attachment adds `size_bytes`, the size of the file.
+
+To read the file itself, pass `{"id": 7, "include_content": true}`. The response adds `content`, the file base64-encoded, and `content_encoding: "base64"`. A file over 1 MiB is refused with an error giving its size; use `download_url` in a browser for those. Link attachments have no file content, so the option changes nothing for them.
+
+**Changed default.** Earlier versions returned BookStack's whole record: `content` held the entire file for a file attachment, and the URL for a link attachment. To get a file's content now, pass `include_content: true`. A link's URL is in `link`, not `content`.
+
+BookStack's API has no details-only read, so the server still receives the whole file from BookStack; it just does not pass it on. `download_url` is a BookStack web address and may require a browser login.
 
 ## Attach a file
 

@@ -11,7 +11,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { BookStackClient, BookStackConfig } from "./bookstack-client.js";
+import { BookStackClient, BookStackConfig, MAX_ATTACHMENT_CONTENT_BYTES } from "./bookstack-client.js";
 import { registerPrompts } from "./prompts.js";
 import {
   loadOAuthConfig,
@@ -539,13 +539,14 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
   readTool(
     "get_attachment",
     {
-      description: "Get an attachment with download_url.",
+      description: "Get an attachment's details and download_url: link for a link attachment, size_bytes for a file. A file's content is left out unless include_content is true.",
       inputSchema: {
-        id: z.coerce.number().min(1)
+        id: z.coerce.number().int().min(1),
+        include_content: z.boolean().optional().describe(`Defaults to false. Set true to also return a file attachment's content, base64-encoded, for files up to ${MAX_ATTACHMENT_CONTENT_BYTES / (1024 * 1024)} MiB; larger files are refused. Link attachments have no content: their URL is in link.`)
       }
     },
     async (args) => {
-      const attachment = await client.getAttachment(args.id);
+      const attachment = await client.getAttachment(args.id, { includeContent: args.include_content });
       return {
         content: [{ type: "text", text: JSON.stringify(attachment) }]
       };
