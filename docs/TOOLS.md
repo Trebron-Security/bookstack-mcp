@@ -125,7 +125,7 @@ On **BookStack v26.09 and later**, the server sends the search to BookStack's bo
 On **earlier versions**, which have no book search, BookStack answers that request with HTTP 404, one extra request per search. The server then reads BookStack's ranked results for the whole wiki 100 at a time and keeps the ones in that book, stopping once it has enough or after checking 500, for example `"book_filter": {"book_id": 12, "scanned": 200}`:
 
 - `scanned` is how many results from the whole wiki were checked. Every returned result is in the book.
-- `truncated: true`, with a `note`, means 500 results were checked without finding enough results in the book, so matches there that rank lower may be missing. `next_offset` is then `null`, since paging on would check the same results. Add more specific search terms rather than paging further.
+- `truncated: true`, with a `note`, means 500 results were checked without finding enough results in the book, so matches there that rank lower may be missing. `next_offset` is then `null`, since paging on would check the same results. Add more specific search terms rather than paging further. When a window fills exactly before the scan has checked every match, `next_offset` is set, and the next window can come back empty with `truncated: true`.
 - BookStack's own count covers the whole wiki, so `total` is given only once the scan has checked every match, as the number found in the book.
 
 On every version:
