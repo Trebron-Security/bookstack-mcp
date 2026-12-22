@@ -13,6 +13,7 @@ const RENDERED = '<h2 id="bkmrk-steps">Steps</h2>\n<p id="bkmrk-restart">Restart
 const RAW = '<h2 id="bkmrk-steps">Steps</h2><p id="bkmrk-restart">Restart the service.</p>';
 const MARKDOWN = '# Steps\n\nRestart the service.';
 const EXPORTED = '# Runbook\n\n## Steps\n\nRestart the service.';
+const CONTENT_KEYS = ['content', 'content_offset', 'content_returned_chars', 'content_truncated', 'content_next_offset'];
 
 type ExportMode = 'refused' | 'empty' | 'error' | 'ok';
 
@@ -202,6 +203,44 @@ test('pages with content never come back empty in another format', async (t) => 
       assert.equal(raw.content, RAW);
       assert.equal('content_note' in raw, false);
       assert.deepEqual(exportCalls(), []);
+    });
+
+    await t.test('include_content: false returns metadata and the content size only', async () => {
+      const tools = (await client.listTools()).tools;
+      assert.equal((tools.find(tool => tool.name === 'get_page')?.inputSchema.properties as any)?.include_content?.type, 'boolean');
+
+      exportMode = 'refused';
+      const meta = await call('get_page', { id: 1, include_content: false, limit: 1, offset: 5 });
+      for (const key of CONTENT_KEYS) assert.equal(key in meta, false, key);
+      assert.equal(meta.revision_count, 3);
+      assert.equal(meta.editor, 'wysiwyg');
+      assert.equal(meta.updated_at, '2026-12-04T00:00:00.000000Z');
+      assert.deepEqual(meta.tags, [{ name: 'type', value: 'runbook', order: 0 }]);
+      assert.equal(meta.url, `http://127.0.0.1:${port}/books/book/page/page-1`);
+      assert.ok(meta.word_count > 0);
+      // The size and format match what a full read of the same format would return.
+      const full = await call('get_page', { id: 1 });
+      assert.equal(meta.content_format, full.content_format);
+      assert.equal(meta.content_total_chars, full.content_total_chars);
+      assert.equal(meta.content_note, full.content_note);
+
+      for (const format of ['markdown', 'raw'] as const) {
+        const metaOf = await call('get_page', { id: 2, format, include_content: false });
+        const fullOf = await call('get_page', { id: 2, format });
+        assert.equal(metaOf.content_format, format);
+        assert.equal(metaOf.content_total_chars, fullOf.content_total_chars);
+        assert.equal('content' in metaOf, false);
+      }
+
+      exportMode = 'ok';
+      const exported = await call('get_page', { id: 1, include_content: false });
+      assert.equal(exported.content_format, 'markdown');
+      assert.equal(exported.content_total_chars, EXPORTED.length);
+
+      // true is the same as omitting the option.
+      assert.deepEqual(await call('get_page', { id: 2, include_content: true }), await call('get_page', { id: 2 }));
+      const invalid = await client.callTool({ name: 'get_page', arguments: { id: 1, include_content: 'no' } });
+      assert.equal(invalid.isError, true);
     });
 
     await t.test('write echoes return HTML pages as HTML and Markdown pages as Markdown', async () => {

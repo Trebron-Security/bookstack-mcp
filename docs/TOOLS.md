@@ -29,7 +29,7 @@ These 24 tools are registered in read-only mode. BookStack permissions can still
 | `search_content` | Full-text search: `query`, optional `type`, `count`, `offset` |
 | `search_pages` | Page search: `query`, optional `book_id`, `count`, `offset` |
 | `get_books` / `get_book` | List books with pagination/filter/sort; read one by `id` |
-| `get_pages` / `get_page` | List by book/chapter; read one in a selected format with content pagination |
+| `get_pages` / `get_page` | List by book/chapter; read one in a selected format with content pagination, or its metadata only with `include_content: false` |
 | `get_chapters` / `get_chapter` | List chapters, optionally by `book_id`; read one by `id` |
 | `get_shelves` / `get_shelf` | List shelves; read a shelf and its books |
 | `get_attachments` / `get_attachment` | List files/links; get metadata and a `download_url` |
@@ -109,6 +109,16 @@ A page with content is never returned as empty. If `markdown` or `text` comes ba
 ```
 
 This happens to WYSIWYG pages when the API account lacks **Export Content**, or when the export returns nothing. Granting the account **Export Content** restores Markdown reads of those pages. Always check `content_format` before treating `content` as Markdown. `content_note` appears only when a substitution was made. The `html` and `raw` formats are never substituted, and a page with no content still returns empty content in the format you asked for.
+
+### Check a page without reading it
+
+Pass `include_content: false` to `get_page` for the page's metadata without its body:
+
+```json
+{"id": 42, "include_content": false}
+```
+
+The response has the page fields (`name`, `editor`, `revision_count`, `updated_at`, `tags`, `word_count`, `url` and similar) with `content_format` and `content_total_chars`, plus `content_note` when the HTML substitute above applies. It has no `content` or paging fields; `offset` and `limit` are ignored. `content_total_chars` is the size a full read of the same `format` would return, so a Markdown read of a WYSIWYG page still calls the Markdown export to measure it.
 
 ## Edit without losing source or tags
 

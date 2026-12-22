@@ -325,19 +325,21 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
   readTool(
     "get_page",
     {
-      description: "Get a page. Returns one format (default markdown); use offset/limit + content_next_offset to paginate large pages. If markdown or text is unavailable for a page that has content, its rendered HTML is returned instead: check content_format and content_note.",
+      description: "Get a page. Returns one format (default markdown); use offset/limit + content_next_offset to paginate large pages. If markdown or text is unavailable for a page that has content, its rendered HTML is returned instead: check content_format and content_note. Pass include_content: false for metadata and content_total_chars without the body.",
       inputSchema: {
         id: z.coerce.number().min(1),
         format: z.enum(["markdown", "html", "text", "raw"]).optional().describe("Which content format to return. Defaults to markdown. 'html' is the rendered page as readers see it (includes resolved, content filtering applied); 'raw' is the stored editor HTML. 'text' is BookStack's plain-text export, starting with the page name. To edit a page, check its 'editor' field: for HTML (WYSIWYG) pages read 'raw' and send it back as update_page.html; for Markdown pages read 'markdown' and send it back as update_page.markdown, because saving html clears the stored Markdown source."),
         offset: z.coerce.number().min(0).optional().describe("Character offset into the content to start from (default 0)"),
-        limit: z.coerce.number().min(1).max(200000).optional().describe("Max characters of content to return (default 50000)")
+        limit: z.coerce.number().min(1).max(200000).optional().describe("Max characters of content to return (default 50000)"),
+        include_content: z.boolean().optional().describe("Defaults to true. Set false for the page's metadata (revision_count, updated_at, tags, editor, content_format, content_total_chars and similar) without the body; offset and limit are then ignored.")
       }
     },
     async (args) => {
       const page = await client.getPage(args.id, {
         format: args.format,
         offset: args.offset,
-        limit: args.limit
+        limit: args.limit,
+        includeContent: args.include_content
       });
       return {
         content: [{ type: "text", text: JSON.stringify(page) }]

@@ -539,6 +539,8 @@ export class BookStackClient {
     format?: PageContentFormat;
     offset?: number;
     limit?: number;
+    /** false returns the metadata and content_total_chars without the body. */
+    includeContent?: boolean;
     /** Set by getPage when it tried BookStack's Markdown export and could not use it. */
     markdownExportProblem?: MarkdownExportProblem;
   }): Promise<any> {
@@ -578,7 +580,9 @@ export class BookStackClient {
       word_count: countWords(page),
       content_format: format,
       ...(contentNote ? { content_note: contentNote } : {}),
-      ...sliceContent(fullContent, options)
+      ...(options?.includeContent === false
+        ? { content_total_chars: fullContent.length }
+        : sliceContent(fullContent, options))
     };
   }
 
@@ -802,6 +806,8 @@ export class BookStackClient {
     format?: PageContentFormat;
     offset?: number;
     limit?: number;
+    /** false returns the page's metadata and content_total_chars without the body. */
+    includeContent?: boolean;
   }): Promise<any> {
     const response = await this.client.get(`/pages/${id}`);
     const pageData = response.data;
