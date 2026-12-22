@@ -776,7 +776,7 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
     writeTool(
       "create_chapter",
       {
-        description: "Create a new chapter within a book",
+        description: "Create a new chapter within a book. Refuses, returning the existing chapter's id and url, when the book already has a chapter with the same name, unless allow_duplicate is true.",
         inputSchema: {
           book_id: z.coerce.number().min(1).describe("Book ID where the chapter will be created"),
           name: z.string().describe("Chapter name"),
@@ -785,7 +785,8 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
           tags: z.array(z.object({
             name: z.string(),
             value: z.string()
-          }).strict()).optional().describe("Tags for the chapter")
+          }).strict()).optional().describe("Tags for the chapter"),
+          allow_duplicate: z.boolean().optional().describe("Defaults to false. Names match ignoring case and surrounding spaces. Set true to create a chapter even though the book already has one with the same name.")
         }
       },
       async (args) => {
@@ -795,7 +796,7 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
           description: args.description,
           description_html: args.description_html,
           tags: args.tags as any
-        });
+        }, { allowDuplicate: args.allow_duplicate });
         return {
           content: [{ type: "text", text: JSON.stringify(chapter) }]
         };
