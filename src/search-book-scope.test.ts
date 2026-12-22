@@ -550,6 +550,64 @@ test('search results carry BookStack\'s url and a short plain-text preview inste
   }
 });
 
+test('BookStack\'s book search results are shaped and paged like every other search', async () => {
+  const wiki = 'https://wiki.example.com';
+  // Book 5 holds every third of 90 results: 30 in the book, so BookStack's book total is 30.
+  const items = ranked(90, rank => rank % 3 === 0 ? 5 : 1).map((item, rank) => rank === 0 ? {
+    ...item,
+    url: `${wiki}/books/vpn-guides/page/result-0`,
+    tags: [{ name: 'env', value: 'prod' }],
+    preview_html: { name: 'Result 0', content: 'Connect the <strong>VPN</strong> client &amp; test it.' },
+  } : item);
+  const { server, client, requests, bookRequests, bookLookups, baseUrl, refused } = await mockSearch(items, { bookSearch: true });
+  try {
+    const first = await client.searchPages('vpn', { bookId: 5, count: 12 });
+    assert.deepEqual(first.book_filter, { book_id: 5 });
+    assert.deepEqual([first.total, first.returned, first.next_offset], [30, 12, 12]);
+    // The summary and book filter come ahead of the results.
+    const keys = Object.keys(first);
+    assert.ok(['total', 'returned', 'next_offset', 'book_filter'].every(key => keys.indexOf(key) < keys.indexOf('results')));
+    const [top, next] = first.results;
+    assert.equal(top.content_preview, 'Connect the VPN client & test it.');
+    assert.equal(top.url, items[0].url);
+    assert.deepEqual(top.tags, [{ name: 'env', value: 'prod' }]);
+    assert.ok(first.results.every((r: any) => !('preview_html' in r)));
+    // Only results without BookStack's url need a book slug, built as before v21.12.
+    assert.equal(next.url, `${baseUrl}/books/five/page/result-3`);
+    assert.equal('content_preview' in next, false);
+    assert.deepEqual(bookLookups, ['/api/books']);
+
+    // Following next_offset reaches every match in the book and ends without an empty window.
+    const calls: any[] = [first];
+    while (calls[calls.length - 1].next_offset !== null) {
+      calls.push(await client.searchPages('vpn', { bookId: 5, count: 12, offset: calls[calls.length - 1].next_offset }));
+    }
+    assert.deepEqual(calls.map(out => [out.returned, out.next_offset]), [[12, 12], [12, 24], [6, null]]);
+    assert.deepEqual(calls.flatMap(ids), items.filter(item => item.book_id === 5).map(item => item.id));
+    assert.ok(calls.every(out => out.total === 30));
+    assert.equal(bookRequests.length, 3);
+    assert.equal(requests.length, 0, 'the wiki-wide search is never read');
+    assert.deepEqual(refused, []);
+  } finally {
+    await close(server);
+  }
+
+  // Before v26.09 the same search is answered from the wiki-wide scan, in the same shape.
+  const old = await mockSearch(items);
+  try {
+    const out = await old.client.searchPages('vpn', { bookId: 5, count: 12 });
+    assert.deepEqual(out.book_filter, { book_id: 5, scanned: 90 });
+    // The scan read every match, so the count in the book is known.
+    assert.deepEqual([out.total, out.returned, out.next_offset], [30, 12, 12]);
+    assert.equal(out.results[0].content_preview, 'Connect the VPN client & test it.');
+    assert.equal(out.results[0].url, items[0].url);
+    assert.ok(out.results.every((r: any) => !('preview_html' in r)));
+    assert.deepEqual(old.refused, []);
+  } finally {
+    await close(old.server);
+  }
+});
+
 test('on BookStack before v25.11, a window over several BookStack pages is taken from each type', async () => {
   // 300 pages and 300 chapters alternate in rank.
   const items = ranked(600, () => 1, rank => rank % 2 ? 'chapter' : 'page');
