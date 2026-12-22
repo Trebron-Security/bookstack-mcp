@@ -234,6 +234,9 @@ test('update_tags merges tags and saves only the tag list, through MCP', async (
       assert.equal(tool.annotations?.readOnlyHint, false);
       assert.equal(tool.annotations?.destructiveHint, true);
       assert.equal(tool.annotations?.idempotentHint, true);
+      // BookStack before v21.08 empties a page saved without html or markdown, which is what
+      // a tags-only save sends, so the claim that content is kept names the version it holds on.
+      assert.match(tool.description ?? '', /page content only on BookStack v21\.08\+; older versions clear it/);
     });
 
     await t.test('HTML page: merges, sends only tags, and keeps the stored source', async () => {

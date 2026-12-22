@@ -1661,6 +1661,10 @@ export class BookStackClient {
    * content unless html or markdown is sent. BookshelfRepo::update reassigns a
    * shelf's books only when the request has books.
    *
+   * PageRepo has kept the content that way since BookStack v21.08. Before that it
+   * saved a page sent without html or markdown with empty HTML, and stored no
+   * revision for it, so tags-only saves of pages need v21.08 or later (TOOLS.md).
+   *
    * The read and save run under the item's edit lock: for pages the page edit lock
    * every page write from this process takes, otherwise the lock update_book,
    * update_chapter or update_shelf takes. So neither another update_tags call nor

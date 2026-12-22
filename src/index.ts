@@ -938,7 +938,7 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
           tags: z.array(z.object({
             name: z.string(),
             value: z.string()
-          }).strict()).optional().describe("Replace all page tags. Omit to preserve tags; [] removes all. Read get_page first and include any tags to keep. Use an empty value for a name-only tag. Can be updated without sending page content. To add or remove single tags, use update_tags."),
+          }).strict()).optional().describe("Replace all page tags. Omit to preserve tags; [] removes all. Read get_page first and include any tags to keep. Use an empty value for a name-only tag. Can be updated without sending page content (BookStack v21.08+; older versions clear the content). To add or remove single tags, use update_tags."),
           include_content: z.boolean().optional().describe("Defaults to true. Set false for a short receipt without the saved page content (id, name, editor, revision_count, updated_at, tags, word_count, url)."),
           changelog: z.string().min(1).max(180).optional().describe("Optional: Revision changelog message shown in the page history (BookStack v26.09+; older servers ignore it)")
         }
@@ -1054,7 +1054,7 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
     writeTool(
       "update_tags",
       {
-        description: "Add or remove tags on a page, book, chapter or shelf without resending the whole list. Reads the current tags, applies remove, then appends each add not already present; other tags and their order are kept. Saves only the tags: content, name, description and shelf books are unchanged. Returns the tags before and after.",
+        description: "Add or remove tags on a page, book, chapter or shelf without resending the whole list. Reads the current tags, applies remove, then appends each add not already present; other tags and their order are kept. Saves only the tags: content, name, description and shelf books are unchanged (page content only on BookStack v21.08+; older versions clear it). Returns the tags before and after.",
         inputSchema: {
           type: z.enum(["page", "book", "chapter", "shelf", "bookshelf"]).describe("Item type; bookshelf (as search results name it) means shelf"),
           id: z.coerce.number().int().min(1),
