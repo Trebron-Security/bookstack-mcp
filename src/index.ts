@@ -871,6 +871,7 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
           chapter_id: z.coerce.number().optional().describe("Optional: Chapter ID if page should be in a chapter"),
           html: z.string().optional().describe("Optional: HTML content"),
           markdown: z.string().optional().describe("Optional: Markdown content"),
+          priority: z.coerce.number().int().min(0).optional().describe("Optional: Sort order in its chapter, or in the book's top level (non-negative integer, lower sorts first)"),
           tags: z.array(z.object({
             name: z.string(),
             value: z.string()
@@ -886,6 +887,7 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
           chapter_id: args.chapter_id,
           html: args.html,
           markdown: args.markdown,
+          priority: args.priority,
           changelog: args.changelog,
           tags: args.tags
         }, { includeContent: args.include_content });

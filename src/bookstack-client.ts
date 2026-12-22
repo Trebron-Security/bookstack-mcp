@@ -72,6 +72,13 @@ function readEditableSource(page: any): { field: 'markdown' | 'html'; content: s
   return { field: 'html', content: page.raw_html };
 }
 
+/** Whether a priority BookStack returned is the one requested. Some PHP/database
+ * setups return integer columns as numeric strings. */
+function priorityMatches(value: unknown, requested: number): boolean {
+  const numeric = typeof value === 'number' || (typeof value === 'string' && value.trim() !== '');
+  return numeric && Number(value) === requested;
+}
+
 const DEFAULT_CONTENT_LIMIT = 50000;
 
 /** Character-range slicing so very large page content can be paginated. */
@@ -903,12 +910,20 @@ export class BookStackClient {
     return await this.enhanceChapterResponse(response.data);
   }
 
+  /**
+   * BookStack v23.08+ applies priority on create, so it is sent with the page rather than
+   * through a second update. The saved priority is still checked: BookStack before v23.08
+   * drops the field on create and update alike, and a book with an automatic sort rule
+   * renumbers its pages after every save. A follow-up update would not help in either
+   * case, so a mismatch is reported in `warning` rather than retried.
+   */
   async createPage(data: {
     name: string;
     html?: string;
     markdown?: string;
     book_id: number;
     chapter_id?: number;
+    priority?: number;
     changelog?: string;
     tags?: Tag[];
   }, options?: { includeContent?: boolean }): Promise<any> {
@@ -916,9 +931,21 @@ export class BookStackClient {
       throw new PublicError('Write operations are disabled. Set BOOKSTACK_ENABLE_WRITE=true to enable.');
     }
     const response = await this.client.post('/pages', data);
-    return options?.includeContent !== false
-      ? await this.enhancePageResponse(response.data)
-      : await this.pageWriteReceipt(response.data);
+    const page = response.data;
+    const result = options?.includeContent !== false
+      ? await this.enhancePageResponse(page)
+      : await this.pageWriteReceipt(page);
+    if (data.priority !== undefined && !priorityMatches(page?.priority, data.priority)) {
+      // First, so it is seen before a long content echo.
+      return {
+        warning: `The page was created (do not create it again), but BookStack saved priority ` +
+          `${page?.priority ?? 'none'}, not ${data.priority}. The usual causes are an automatic sort rule on ` +
+          'the book, which reorders its pages on every save, or BookStack older than v23.08, which ignores ' +
+          'priority; update_page cannot change it in either case.',
+        ...result,
+      };
+    }
+    return result;
   }
 
   async deleteBook(id: number): Promise<any> {

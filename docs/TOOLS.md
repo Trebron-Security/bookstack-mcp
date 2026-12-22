@@ -52,7 +52,7 @@ These 24 tools appear only when [write-mode requirements](CONFIGURATION.md#crede
 |---|---|
 | `create_book` / `update_book` / `delete_book` | Manage books; deletion goes to the recycle bin |
 | `create_chapter` / `update_chapter` / `delete_chapter` | Manage chapters, move via `book_id`, reorder via `priority` |
-| `create_page` / `update_page` / `delete_page` | Manage page source, location, tags, and revision summary; create/update support optional short receipts (see below) |
+| `create_page` / `update_page` / `delete_page` | Manage page source, location, order (`priority`), tags, and revision summary; create/update support optional short receipts (see below) |
 | `replace_in_page` | Replace one exact occurrence of text in a page's stored source, without resending the page |
 | `create_shelf` / `update_shelf` / `delete_shelf` | Manage shelf metadata and book membership |
 | `create_attachment` / `update_attachment` / `delete_attachment` | Create **link** attachments, update metadata, or delete; file uploads use `create_file_attachment` |
@@ -182,6 +182,16 @@ Move a page to a book's top level with `update_page`:
 ```
 
 To move into a chapter, provide that chapter's ID and its book ID. `priority` is a non-negative integer; lower values sort first. `update_chapter` also supports `book_id` and `priority`.
+
+`create_page` also accepts `priority`, so a page that must sort first, such as the newest entry in a newest-first log chapter, is placed in the same call:
+
+```json
+{"name": "2026-12-04 maintenance", "book_id": 12, "chapter_id": 7, "html": "<p>Patched both hosts.</p>", "priority": 0}
+```
+
+Without `priority`, BookStack adds the page after its siblings, or where the book's automatic sort rule puts it. The priority orders the page among the chapter's pages, or among the book's top-level pages and chapters. Pages with the same priority have no defined order between them, so give the new page a lower priority than the page that is first now (renumber the others with `update_page` if that one is already `0`).
+
+BookStack v23.08+ applies `priority` on create. If the created page has another priority, the response starts with a `warning`; the page was created, so do not create it again. There are two known causes, and `update_page` cannot set the priority in either case: the book has an automatic sort rule, which renumbers its contents after every save, or BookStack is older than v23.08, which ignores `priority` on page writes.
 
 ## Upload a gallery image
 
