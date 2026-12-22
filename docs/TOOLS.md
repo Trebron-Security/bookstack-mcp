@@ -26,7 +26,7 @@ These 24 tools are registered in read-only mode. BookStack permissions can still
 
 | Tool | Purpose / key arguments |
 |---|---|
-| `search_content` | Full-text search: `query`, optional `type`, `count`, `offset` |
+| `search_content` | Full-text search: `query`, optional `type`, `book_id`, `count`, `offset` |
 | `search_pages` | Page search: `query`, optional `book_id`, `count`, `offset` |
 | `get_books` / `get_book` | List books with pagination/filter/sort; read one by `id` |
 | `get_pages` / `get_page` | List by book/chapter; read one in a selected format with content pagination |
@@ -42,7 +42,7 @@ These 24 tools are registered in read-only mode. BookStack permissions can still
 | `export_page` / `export_book` / `export_chapter` | Export by `id` and `format` |
 | `get_recent_changes` | Recently updated content; `type`, `days`, `limit` |
 
-Most list tools default to `offset: 0`, `count: 50`, with count capped at 500 where specified by the schema. `get_recent_changes` defaults to 30 days and 20 results, with a maximum limit of 100. `sort` and `filter` use the underlying BookStack API syntax; check your instance's `/api/docs` for supported fields.
+Most list tools default to `offset: 0`, `count: 50`, with count capped at 500 where specified by the schema. The two search tools return 20 results by default and up to 500 per call ([details](#search-within-a-book)). `get_recent_changes` defaults to 30 days and 20 results, with a maximum limit of 100. `sort` and `filter` use the underlying BookStack API syntax; check your instance's `/api/docs` for supported fields.
 
 ## Write tools
 
@@ -89,6 +89,24 @@ Pass this to `search_content`. For pages in a known book, use `search_pages`:
 For author filters, BookStack expects a **user slug** or `me`, not a numeric user ID: `"{created_by:jane-doe}"`, `"{updated_by:me}"`, or `"{owned_by:jane-doe}"`. Use `find_users` if your account can access user lookup; otherwise obtain the slug from an administrator. Numeric author filters are rejected to avoid misleading results. `me` refers to the effective BookStack token account, which may be shared by many connector users.
 
 List pagination and content pagination are separate. To continue a result list, advance `offset` by the number of returned entries until the list is exhausted. A search/list response is a preview, not the complete page body.
+
+### Search within a book
+
+Pass `book_id` to `search_pages` for pages, or to `search_content` for pages and chapters. A `{book_id:12}` term in the query does the same:
+
+```json
+{"query": "deployment {book_id:12}", "count": 10}
+```
+
+BookStack's search API has no book filter: it ignores a `{book_id:...}` term and searches the whole wiki. So the server takes the term out of the query, reads BookStack's ranked results for the whole wiki 100 at a time, and keeps the ones in that book, stopping once it has enough or after the top 500. The response says this was done in `book_filter`, placed ahead of the results, for example `"book_filter": {"book_id": 12, "scanned": 200}`. Its `search_query` is the query without the term.
+
+- `scanned` is how many results from the whole wiki were checked. Every returned result is in the book.
+- `truncated: true`, with a `note`, means the top 500 were checked without finding enough results in the book, so matches there that rank lower may be missing. Add more specific search terms rather than paging further.
+- `offset` counts results within the book.
+- A `book_id` and a `{book_id:...}` term naming different books, an excluded book (`-{book_id:12}`), and `type` `book` or `bookshelf` with a book filter are refused with an error.
+- A `{book_id:...}` inside a quoted phrase or a `[tag]` is part of that phrase or tag, and is left alone.
+
+BookStack returns at most 100 search results per request and pages them with a page number. The server translates `count` and `offset` into those pages. When `offset` is a multiple of `count` and `count` is 100 or less, that is one request. Other windows, up to 500 results, take one request per 100 results they span.
 
 ### Read a large page
 
