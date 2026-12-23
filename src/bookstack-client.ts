@@ -1079,6 +1079,23 @@ export class BookStackClient {
     return result;
   }
 
+  /**
+   * The response for a PDF or ZIP export: BookStack's web download URL for the item at
+   * itemPath, not the file itself. Opening the URL needs a BookStack browser login.
+   */
+  private webExportResponse(format: 'pdf' | 'zip', itemPath: string, slug: string, item: Record<string, unknown>) {
+    return {
+      format,
+      filename: `${slug}.${format}`,
+      download_url: `${this.baseUrl}${itemPath}/export/${format}`,
+      content_type: format === 'pdf' ? 'application/pdf' : 'application/zip',
+      export_success: true,
+      ...item,
+      direct_download: true,
+      note: "This is a direct link to BookStack's web export. You may need to be logged in to BookStack to access it."
+    };
+  }
+
   async exportPage(id: number, format: 'html' | 'pdf' | 'markdown' | 'plaintext' | 'zip'): Promise<any> {
     try {
       // For binary formats (PDF, ZIP), return BookStack web URL using slugs
@@ -1087,23 +1104,9 @@ export class BookStackClient {
         const page = await this.getPage(id);
         const book = await this.getBook(page.book_id);
         
-        // Construct the correct web URL with slugs
-        const directUrl = `${this.baseUrl}/books/${book.slug}/page/${page.slug}/export/${format}`;
-        const filename = `${page.slug}.${format}`;
-        const contentType = format === 'pdf' ? 'application/pdf' : 'application/zip';
-        
-        return {
-          format: format,
-          filename: filename,
-          download_url: directUrl,
-          content_type: contentType,
-          export_success: true,
-          page_id: id,
-          page_name: page.name,
-          book_name: book.name,
-          direct_download: true,
-          note: "This is a direct link to BookStack's web export. You may need to be logged in to BookStack to access it."
-        };
+        return this.webExportResponse(format, `/books/${book.slug}/page/${page.slug}`, page.slug, {
+          page_id: id, page_name: page.name, book_name: book.name
+        });
       } else {
         // For text formats, fetch the content via API
         const response = await this.client.get(`/pages/${id}/export/${format}`);
@@ -1127,22 +1130,9 @@ export class BookStackClient {
       // First fetch the book data to get slug
       const book = await this.getBook(id);
       
-      // Construct the correct web URL with slug
-      const directUrl = `${this.baseUrl}/books/${book.slug}/export/${format}`;
-      const filename = `${book.slug}.${format}`;
-      const contentType = format === 'pdf' ? 'application/pdf' : 'application/zip';
-      
-      return {
-        format: format,
-        filename: filename,
-        download_url: directUrl,
-        content_type: contentType,
-        export_success: true,
-        book_id: id,
-        book_name: book.name,
-        direct_download: true,
-        note: "This is a direct link to BookStack's web export. You may need to be logged in to BookStack to access it."
-      };
+      return this.webExportResponse(format, `/books/${book.slug}`, book.slug, {
+        book_id: id, book_name: book.name
+      });
     }
     
     // For text formats, fetch the content via API
@@ -1157,23 +1147,9 @@ export class BookStackClient {
       const chapter = await this.getChapter(id);
       const book = await this.getBook(chapter.book_id);
       
-      // Construct the correct web URL with both book and chapter slugs
-      const directUrl = `${this.baseUrl}/books/${book.slug}/chapter/${chapter.slug}/export/${format}`;
-      const filename = `${chapter.slug}.${format}`;
-      const contentType = format === 'pdf' ? 'application/pdf' : 'application/zip';
-      
-      return {
-        format: format,
-        filename: filename,
-        download_url: directUrl,
-        content_type: contentType,
-        export_success: true,
-        chapter_id: id,
-        chapter_name: chapter.name,
-        book_name: book.name,
-        direct_download: true,
-        note: "This is a direct link to BookStack's web export. You may need to be logged in to BookStack to access it."
-      };
+      return this.webExportResponse(format, `/books/${book.slug}/chapter/${chapter.slug}`, chapter.slug, {
+        chapter_id: id, chapter_name: chapter.name, book_name: book.name
+      });
     }
     
     // For text formats, fetch the content via API
