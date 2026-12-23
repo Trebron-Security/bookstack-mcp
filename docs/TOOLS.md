@@ -291,7 +291,7 @@ Move a page to a book's top level with `update_page`:
 
 `chapter_id: 0` takes the page out of its chapter and puts it at the top level of `book_id`. Leave out `book_id` to keep the page in its current book. A null or empty `chapter_id` is refused, not read as 0.
 
-To move into a chapter, provide that chapter's ID and its book ID. `priority` is a non-negative integer; lower values sort first. `update_chapter` also supports `book_id` and `priority`.
+To move into a chapter, pass its ID as `chapter_id`. A `chapter_id` other than 0 decides the book: BookStack moves the page into that chapter's book and does not use `book_id`, even if it names another book. `priority` is a non-negative integer; lower values sort first. `update_chapter` also supports `book_id` and `priority`.
 
 `create_page` also accepts `priority`, so a page that must sort first, such as the newest entry in a newest-first log chapter, is placed in the same call:
 
