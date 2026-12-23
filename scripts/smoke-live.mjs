@@ -56,6 +56,11 @@ const TAG = 'mcp-smoke';
 const LOOPBACK = '127.0.0.1';
 const UPLOAD_PATH = '/mcp-upload';
 const STARTUP_TIMEOUT_MS = 60_000;
+// freePort() closes its probe before the server binds the port, so another process can
+// take the port in between; the server then exits with EADDRINUSE. The script starts it
+// again on a new port, this many times in all.
+const PORT_ATTEMPTS = 3;
+const PORT_TAKEN = 'another process took its port (EADDRINUSE)';
 // Ctrl+C reaches every process in the terminal's process group, the server included.
 // The stdio server ignores it, so it is still running to delete what the run created;
 // the script closes it when done. The HTTP server runs in a group of its own (on Windows,
@@ -186,6 +191,27 @@ async function freePort() {
   const { port } = server.address();
   await new Promise(resolve => server.close(() => resolve()));
   return port;
+}
+
+/** Whether the server's output says it could not listen because its port was in use. */
+function portWasTaken(output) {
+  return /\bEADDRINUSE\b/.test(output);
+}
+
+/**
+ * Resolves with `start(port)` for a port that was free a moment ago. The port is chosen
+ * before the server starts, because MCP_UPLOAD_BASE_URL names it. When `start` reports
+ * `portTaken`, stops that attempt and tries a new port, `attempts` times in all.
+ */
+async function onFreePort(start, { attempts = PORT_ATTEMPTS, pickPort = freePort } = {}) {
+  for (let attempt = 1; ; attempt++) {
+    const started = await start(await pickPort());
+    if (!started.portTaken) return started;
+    if (attempt >= attempts) {
+      return { ...started, error: `${PORT_TAKEN} on ${attempts} attempts, each on a new port` };
+    }
+    await started.stop();
+  }
 }
 
 /** BookStack search syntax ({filters}, [tags], "exact", -negation) stripped from a name. */
@@ -793,8 +819,12 @@ async function main() {
  * server can write, and waits for its "listening" line. Resolves with the server's
  * address and controls, and with `error` set if it did not start.
  */
-async function startHttpServer(config, onStderr, stopped) {
-  const port = await freePort();
+function startHttpServer(config, onStderr, stopped) {
+  return onFreePort(port => startHttpServerOn(port, config, onStderr, stopped));
+}
+
+/** One attempt of startHttpServer(), on `port`; `portTaken` says whether to try another. */
+async function startHttpServerOn(port, config, onStderr, stopped) {
   const base = `http://${LOOPBACK}:${port}`;
   // A new directory of its own: at startup the server removes staged files it finds there.
   const uploadDir = config.serverWrite ? await mkdtemp(join(tmpdir(), 'bookstack-mcp-smoke-')) : '';
@@ -809,6 +839,11 @@ async function startHttpServer(config, onStderr, stopped) {
   child.stdin.on('error', () => {});
   const exited = new Promise(resolve => {
     child.once('exit', () => resolve());
+    child.once('error', () => resolve());
+  });
+  // Later than 'exit': its stderr has been read to the end.
+  const closed = new Promise(resolve => {
+    child.once('close', () => resolve());
     child.once('error', () => resolve());
   });
   const running = () => child.pid !== undefined && child.exitCode === null && child.signalCode === null;
@@ -856,10 +891,11 @@ async function startHttpServer(config, onStderr, stopped) {
     };
     const timer = setTimeout(() => done(`no "listening" line within ${STARTUP_TIMEOUT_MS / 1000} s`), STARTUP_TIMEOUT_MS);
     child.stderr.on('data', onData);
-    exited.then(() => done(`it exited (${child.signalCode ?? child.exitCode ?? 'not started'}) before listening`));
+    closed.then(() => done(portWasTaken(startup) ? PORT_TAKEN
+      : `it exited (${child.signalCode ?? child.exitCode ?? 'not started'}) before listening`));
     stopped.then(() => done('interrupted'));
   });
-  return { base, uploads: Boolean(uploadDir), error, stop, kill };
+  return { base, uploads: Boolean(uploadDir), error, portTaken: error === PORT_TAKEN, stop, kill };
 }
 
 // Run when started as a script; the tests import the helpers.
@@ -880,4 +916,4 @@ if (startedAsScript()) {
   });
 }
 
-export { readConfig, searchTerms, serverEnv, uploadUrlProblem };
+export { onFreePort, portWasTaken, readConfig, searchTerms, serverEnv, uploadUrlProblem };
