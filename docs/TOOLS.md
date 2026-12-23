@@ -44,6 +44,8 @@ These 24 tools are registered in read-only mode. BookStack permissions can still
 
 Most list tools default to `offset: 0`, `count: 50`, with count capped at 500 where specified by the schema. `get_recent_changes` defaults to 30 days and 20 results, with a maximum limit of 100. `sort` and `filter` use the underlying BookStack API syntax; check your instance's `/api/docs` for supported fields.
 
+On the list, read and export tools, IDs, `offset` and `count` must be whole numbers. IDs start at 1 and `offset` at 0. A list tool's `count` is 1 to 500.
+
 ## Write tools
 
 These 24 tools appear only when [write-mode requirements](CONFIGURATION.md#credentials-and-permissions) are met. Two more, the upload tools in the table, also need [upload slots](CONFIGURATION.md#file-upload-slots) turned on. Tool visibility is not a grant of BookStack permission.
@@ -88,7 +90,7 @@ Pass this to `search_content`. For pages in a known book, use `search_pages`:
 
 For author filters, BookStack expects a **user slug** or `me`, not a numeric user ID: `"{created_by:jane-doe}"`, `"{updated_by:me}"`, or `"{owned_by:jane-doe}"`. Use `find_users` if your account can access user lookup; otherwise obtain the slug from an administrator. Numeric author filters are rejected to avoid misleading results. This includes the negated form, such as `"-{created_by:5}"`. `me` refers to the effective BookStack token account, which may be shared by many connector users.
 
-List pagination and content pagination are separate. To continue a result list, advance `offset` by the number of returned entries until the list is exhausted. A search/list response is a preview, not the complete page body. On the list, read and export tools, IDs, `offset` and `count` must be whole numbers. IDs start at 1 and `offset` at 0. A list tool's `count` is 1 to 500.
+List pagination and content pagination are separate. To continue a result list, advance `offset` by the number of returned entries until the list is exhausted. A search/list response is a preview, not the complete page body.
 
 ### Read a large page
 
