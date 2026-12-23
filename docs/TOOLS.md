@@ -138,7 +138,7 @@ On every version:
 - The server reads the query the way BookStack does: quoted phrases first, then `[tags]`, then `{filters}`. A `{book_id:...}` or `{type:...}` that BookStack does not read as a filter is left alone, such as one inside a phrase, a tag or another `{...}`, or one with a line break before its `}`.
 - With a book filter and no `type`, `search_content` searches only pages and chapters, unless the query has a `{type:...}` term that BookStack applies. BookStack ignores one inside a phrase or tag, and one written another way, such as `{Type:page}` or `{ type:page}`.
 
-BookStack returns at most 100 search results per request and pages them with a page number. The server translates `count` and `offset` into those pages. When `offset` is a multiple of `count` and `count` is 100 or less, that is one request. Other windows, up to 500 results, take one request per 100 results they span. Queries are limited to 2,000 characters.
+Both search tools take whole numbers: `count` from 1 to 500 (default 20), `offset` from 0 and `book_id` from 1. BookStack returns at most 100 search results per request and pages them with a page number. The server translates `count` and `offset` into those pages. When `offset` is a multiple of `count` and `count` is 100 or less, that is one request. Other windows, up to 500 results, take one request per 100 results they span. Queries are limited to 2,000 characters.
 
 #### Search paging before BookStack v25.11
 
