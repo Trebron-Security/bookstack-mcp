@@ -110,6 +110,15 @@ function contentFallbackNote(format: 'markdown' | 'text', exportProblem?: Markdo
  */
 const PAGED_FALLBACK_NOTE = ' If earlier chunks of this read had another content_format or content_total_chars, restart at offset 0.';
 
+/**
+ * The note on a Markdown read of a Markdown-editor page that holds no stored Markdown, only
+ * HTML. An account without the "change editor" permission that saves such a page as HTML
+ * leaves its editor at "markdown" and clears its Markdown, so the Markdown returned is
+ * BookStack's export of the HTML. Without a note a caller takes it for the page's source,
+ * and saving it back with update_page markdown converts the page.
+ */
+const MARKDOWN_EDITOR_EXPORT_NOTE = 'This page uses the Markdown editor but has no stored Markdown (it was last saved as HTML), so this Markdown is BookStack\'s export of its HTML. Saving Markdown with update_page would replace the stored HTML; to keep it, edit format raw and save that back as html.';
+
 // BookStack base URLs whose export refusal has already been logged. An account without
 // Export Content is refused on every Markdown or plain-text read of a page with no stored
 // Markdown, so logging each one filled stderr with the same line. Each caller still gets
@@ -867,6 +876,7 @@ export class BookStackClient {
     // back empty, enhancePageResponse returns the page's HTML instead.
     const requestedFormat = options?.format ?? 'markdown';
     let markdownExportProblem: MarkdownExportProblem | undefined;
+    let contentNote: string | undefined;
     if (requestedFormat === 'markdown' && !pageData.markdown) {
       try {
         // As text: the default JSON parsing would turn an export that happens to be valid
@@ -874,6 +884,11 @@ export class BookStackClient {
         const exportResponse = await this.client.get(`/pages/${id}/export/markdown`, { responseType: 'text' });
         if (hasNonBlankText(exportResponse.data)) {
           pageData.markdown = exportResponse.data;
+          // WYSIWYG pages say by their editor that Markdown is an export; a Markdown-editor
+          // page holding only HTML does not. An empty Markdown page has no HTML to replace.
+          if (pageData.editor === 'markdown' && (hasNonBlankText(pageData.raw_html) || hasNonBlankText(pageData.html))) {
+            contentNote = MARKDOWN_EDITOR_EXPORT_NOTE;
+          }
         } else {
           markdownExportProblem = 'empty';
         }
@@ -909,7 +924,7 @@ export class BookStackClient {
       }
     }
 
-    return await this.enhancePageResponse(pageData, { ...options, markdownExportProblem });
+    return await this.enhancePageResponse(pageData, { ...options, markdownExportProblem, contentNote });
   }
 
   async getChapters(bookId?: number, offset = 0, count = 50): Promise<any> {

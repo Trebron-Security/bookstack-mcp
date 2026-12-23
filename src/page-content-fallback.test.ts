@@ -185,6 +185,35 @@ test('pages with content never come back empty in another format', async (t) => 
       assert.equal('content_note' in page, false);
     });
 
+    await t.test('a Markdown-editor page holding only HTML says its Markdown is an export', async () => {
+      // Saved as HTML by an account that cannot change editors: the editor is still
+      // "markdown", but BookStack cleared the Markdown, so a Markdown read is the export.
+      pages[8] = basePage(8, { editor: 'markdown', html: RENDERED, raw_html: RAW, markdown: '' });
+      exportMode = 'ok';
+      const page = await call('get_page', { id: 8 });
+      assert.equal(page.content_format, 'markdown');
+      assert.equal(page.content, EXPORTED);
+      assert.match(page.content_note, /no stored Markdown/);
+      assert.match(page.content_note, /export of its HTML/);
+      assert.match(page.content_note, /would replace the stored HTML/);
+      const meta = await call('get_page', { id: 8, include_content: false });
+      assert.equal(meta.content_note, page.content_note);
+
+      // Pages whose editor already says so, or that have no HTML to lose, get no note.
+      const wysiwyg = await call('get_page', { id: 1 });
+      assert.equal(wysiwyg.content_format, 'markdown');
+      assert.equal('content_note' in wysiwyg, false);
+      const emptyMarkdown = await call('get_page', { id: 6 });
+      assert.equal('content_note' in emptyMarkdown, false);
+
+      // Without the export the HTML substitute and its own note apply, as on WYSIWYG pages.
+      exportMode = 'refused';
+      const substituted = await call('get_page', { id: 8 });
+      assert.equal(substituted.content_format, 'html');
+      assert.match(substituted.content_note, /no Markdown source/);
+      assert.doesNotMatch(substituted.content_note, /export of its HTML/);
+    });
+
     await t.test('Markdown pages are unchanged and never call the export', async () => {
       exportMode = 'refused';
       requests.length = 0;

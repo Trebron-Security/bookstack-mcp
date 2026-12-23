@@ -112,6 +112,8 @@ A page with content is never returned as empty. If `markdown` or `text` comes ba
 
 This happens to WYSIWYG pages when the API account lacks **Export Content**, when the export fails, or when it returns nothing. The note says which. "Refused" means BookStack answered 403: grant the account **Export Content** to restore Markdown reads of those pages. "Failed" means any other error, such as a timeout or a server error, and a later read may return Markdown. The server logs a refusal to stderr once per process, and each failure every time. Always check `content_format` before treating `content` as Markdown. `content_note` appears only when a substitution was made. The `html` and `raw` formats are never substituted, and a page with no content still returns empty content in the format you asked for.
 
+A page can have `editor: "markdown"` but no stored Markdown, for example after an account without the change-editor permission saved it as HTML. A `markdown` read of such a page returns BookStack's Markdown export of its HTML, with a `content_note` that says so. Saving Markdown to it with `update_page` replaces the stored HTML. To keep the HTML, edit `format: "raw"` and save it back as `html`.
+
 Each call decides the format again. If the export works on one call and fails on the next, for example on a timeout or a server error, a paged Markdown read switches to HTML part way, or the reverse. Apply the paging rule above: when a chunk's `content_format` or `content_total_chars` differs from the first chunk's, restart at offset 0. A substituted chunk after the first also says so in its `content_note`.
 
 ### Check a page without reading it
