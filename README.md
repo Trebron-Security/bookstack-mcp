@@ -94,6 +94,7 @@ Version 5.10.0 adds [team mapping](docs/CONFIGURATION.md#entra-team-mapping) by 
 
 - For HTML/WYSIWYG pages, read `get_page` with `format: "raw"` and update using `html`. The rendered `html` view can remove editor attributes and resolve includes.
 - For Markdown pages, read `format: "markdown"` and update using `markdown`. Saving `html` clears the stored Markdown source.
+- A Markdown page with no stored Markdown holds only HTML, and its `markdown` read carries a `content_note`. Read `format: "raw"` and update using `html`.
 - Tags replace the entire tag list. Omit `tags` to preserve it, or send `[]` to clear it. Read the current list before changing individual tags. To add or remove single tags without resending the list, use `update_tags`.
 - Read all content chunks before replacing a large page. [Worked examples](docs/TOOLS.md#edit-without-losing-source-or-tags) show the workflow.
 
