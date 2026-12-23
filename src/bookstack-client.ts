@@ -2237,7 +2237,7 @@ export class BookStackClient {
         });
       } else {
         // For text formats, fetch the content via API
-        const response = await this.client.get(`/pages/${id}/export/${format}`);
+        const response = await this.client.get(`/pages/${id}/export/${format}`, { responseType: 'text' });
         
         // For text formats, validate and return as string
         if (!response.data) {
