@@ -107,8 +107,11 @@ function readPhrase(query: string, open: number): { close: number; stop: number 
  * Quoted phrases and [tags] are kept as written: BookStack reads them before filters, so
  * a {...} inside one is part of the phrase or tag, not a filter. The query is read once,
  * left to right, so the time taken grows only in step with its length.
+ *
+ * `typeTerm` says whether the query has a {type:...} term that BookStack applies, so the
+ * caller can tell when the query chooses its own content types.
  */
-export function resolveBookScope(query: string, bookId?: number): { query: string; bookId?: number } {
+export function resolveBookScope(query: string, bookId?: number): { query: string; bookId?: number; typeTerm: boolean } {
   const ids = new Set<number>();
   if (bookId !== undefined) ids.add(bookId);
   // The query without its book terms: loose text, whose spacing is tidied once a term is
@@ -192,10 +195,11 @@ export function resolveBookScope(query: string, bookId?: number): { query: strin
     );
   }
   const [scoped] = ids;
+  const hasTypeTerm = typeTerm !== undefined;
   const narrowed = scoped !== undefined && typeTerm !== undefined && fitTypeTermToBook(typeTerm.piece, typeTerm.dash);
-  if (!removed && !narrowed) return { query, bookId: scoped };
+  if (!removed && !narrowed) return { query, bookId: scoped, typeTerm: hasTypeTerm };
   copyTo(query.length);
-  if (!removed) return { query: pieces.map((piece) => piece.text).join(''), bookId: scoped };
+  if (!removed) return { query: pieces.map((piece) => piece.text).join(''), bookId: scoped, typeTerm: hasTypeTerm };
   // Close the gap a removed term left, without touching spacing inside a phrase or tag.
   let stripped = '';
   let loose = '';
@@ -208,7 +212,7 @@ export function resolveBookScope(query: string, bookId?: number): { query: strin
     loose = '';
   }
   stripped += loose.replace(/\s{2,}/g, ' ');
-  return { query: stripped.trim(), bookId: scoped };
+  return { query: stripped.trim(), bookId: scoped, typeTerm: hasTypeTerm };
 }
 
 /**
@@ -1260,8 +1264,9 @@ export class BookStackClient {
         throw new PublicError(`type "${type}" cannot be combined with book_id: only pages and chapters belong to a book.`);
       }
       // Only pages and chapters carry a book_id, so keep books and shelves from
-      // taking up the scan, unless the query already chooses its own types.
-      if (!type && !/\{\s*type\s*:/i.test(scope.query)) type = 'page|chapter';
+      // taking up the scan, unless the query already chooses its own types. A term
+      // BookStack does not apply, such as {Type:page} or one in a phrase, does not.
+      if (!type && !scope.typeTerm) type = 'page|chapter';
     }
     return this.runSearch(scope.query, type, scope.bookId, options);
   }
@@ -1479,7 +1484,11 @@ export class BookStackClient {
         scanned++;
         if (Number(result.book_id) === bookId) matches.push(result);
       }
-      if (checked.length === fresh.length && isLastSearchPage(results, page, SEARCH_PAGE_MAX, total)) {
+      // Before v25.11, BookStack's total adds up the matches of each type while a page holds
+      // up to 100 of each, so the last page can be full. Having checked as many results as
+      // BookStack counts also means the results ran out.
+      const checkedTotal = total !== undefined && scanned >= total;
+      if (checked.length === fresh.length && (checkedTotal || isLastSearchPage(results, page, SEARCH_PAGE_MAX, total))) {
         exhausted = true;
         break;
       }

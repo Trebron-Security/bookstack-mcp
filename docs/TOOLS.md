@@ -127,7 +127,7 @@ On **BookStack v26.09 and later**, the server sends the search to BookStack's bo
 On **earlier versions**, which have no book search, BookStack answers that request with HTTP 404, one extra request per search. The server then reads BookStack's ranked results for the whole wiki 100 at a time and keeps the ones in that book, stopping once it has enough or after checking 500, for example `"book_filter": {"book_id": 12, "scanned": 200}`:
 
 - `scanned` is how many results from the whole wiki were checked. Every returned result is in the book.
-- `truncated: true`, with a `note`, means 500 results were checked without finding enough results in the book, so matches there that rank lower may be missing. `next_offset` is then `null`, since paging on would check the same results. Add more specific search terms rather than paging further. When a window fills exactly before the scan has checked every match, `next_offset` is set, and the next window can come back empty with `truncated: true`.
+- `truncated: true`, with a `note`, means 500 results were checked without finding enough results in the book, and BookStack had more. Matches in the book that rank lower may be missing. `next_offset` is then `null`, since paging on would check the same results. Add more specific search terms rather than paging further. When a window fills exactly before the scan has checked every match, `next_offset` is set, and the next window can come back empty with `truncated: true`.
 - BookStack's own count covers the whole wiki, so `total` is given only once the scan has checked every match, as the number found in the book.
 
 On every version:
@@ -135,7 +135,8 @@ On every version:
 - `offset` counts results within the book.
 - A `book_id` and a `{book_id:...}` term naming different books, an excluded book (`-{book_id:12}`), and `type` `book` or `bookshelf` with a book filter are refused with an error.
 - Books and shelves are never in a book. With a book filter, a `{type:...}` term in the query that names only books or shelves, such as `{type:book}`, is refused too. One that also names pages or chapters is narrowed to them: `{type:page|book}` is sent as `{type:page}`, and `search_query` shows that. BookStack uses only the last `{type:...}` term and reads `-{type:book}` as `{type:book}`, so the server checks that last term, with or without the `-`.
-- A `{book_id:...}` inside a quoted phrase or a `[tag]` is part of that phrase or tag, and is left alone.
+- A `{book_id:...}` or `{type:...}` inside a quoted phrase or a `[tag]` is part of that phrase or tag, and is left alone.
+- With a book filter and no `type`, `search_content` searches only pages and chapters, unless the query has a `{type:...}` term that BookStack applies. BookStack ignores one inside a phrase or tag, and one written another way, such as `{Type:page}` or `{ type:page}`.
 
 BookStack returns at most 100 search results per request and pages them with a page number. The server translates `count` and `offset` into those pages. When `offset` is a multiple of `count` and `count` is 100 or less, that is one request. Other windows, up to 500 results, take one request per 100 results they span. Queries are limited to 2,000 characters.
 
