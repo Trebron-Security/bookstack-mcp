@@ -62,7 +62,10 @@ test('retries can recover and do not hold a concurrency permit during backoff', 
   await until(() => ran, 'a free permit during backoff');
   await other;
   t.mock.timers.tick(19);
-  await new Promise(resolve => setImmediate(resolve));
+  // Real time goes well past the 20 ms Retry-After. A backoff on the mocked clock still
+  // waits; one that escaped the mock, as a named import of setTimeout does, would retry.
+  const paused = performance.now();
+  await until(() => performance.now() - paused >= 100, 'real time to pass');
   assert.equal(attempts, 1, 'no retry before Retry-After has passed');
   t.mock.timers.tick(1);
   assert.equal((await request).data, 'ok');
