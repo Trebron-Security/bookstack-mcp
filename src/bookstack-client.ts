@@ -1015,8 +1015,10 @@ export class BookStackClient {
    * stable whether BookStack ranks all types together or pages each type separately.
    *
    * `total`, the number of matches in the book, is known only when the scan reached the end
-   * of BookStack's results. Otherwise `more` says whether the window was filled, so more
-   * matches may follow; when the scan limit stopped it short, paging on cannot find more.
+   * of BookStack's results and checked as many as BookStack counts. When the ranking shifts
+   * between requests, a result can move from a page not yet read to one already read, and is
+   * never checked. Otherwise `more` says whether the window was filled, so more matches may
+   * follow; when the scan limit stopped it short, paging on cannot find more.
    */
   private async searchWithinBook(query: string, bookId: number, offset: number, count: number): Promise<SearchWindow & {
     scanned: number;
@@ -1027,10 +1029,13 @@ export class BookStackClient {
     const matches: SearchResult[] = [];
     let scanned = 0;
     let exhausted = false;
+    // BookStack's count of matches across the wiki, from the last page read.
+    let wikiTotal: number | undefined;
     // The page cap also ends the scan if BookStack keeps answering with results already seen.
     const maxPages = Math.ceil(BOOK_FILTER_SCAN_LIMIT / SEARCH_PAGE_MAX);
     for (let page = 1; page <= maxPages && scanned < BOOK_FILTER_SCAN_LIMIT && matches.length < wanted; page++) {
       const { results, total } = await this.fetchSearchPage(query, page, SEARCH_PAGE_MAX);
+      wikiTotal = total ?? wikiTotal;
       const fresh = unseenSearchResults(results, seen);
       // A page can hold 100 results of each type when BookStack pages per type, so the limit
       // is applied to results checked, not to pages read.
@@ -1044,9 +1049,10 @@ export class BookStackClient {
         break;
       }
     }
+    const checkedAll = exhausted && (wikiTotal === undefined || scanned >= wikiTotal);
     return {
       results: matches.slice(offset, wanted),
-      total: exhausted ? matches.length : undefined,
+      total: checkedAll ? matches.length : undefined,
       more: exhausted ? matches.length > wanted : matches.length >= wanted,
       scanned,
       truncated: !exhausted && matches.length < wanted,

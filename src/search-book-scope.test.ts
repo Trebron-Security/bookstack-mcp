@@ -192,6 +192,52 @@ test('a book filter reports when it stopped at the scan limit, and not when the 
   }
 });
 
+test('a book filter gives a total only when it checked as many results as BookStack counts', async () => {
+  // Book 5 holds results ranked 3, 100 and 120. After page 1 is read, the result ranked 100
+  // moves up to page 1 and the one ranked 99 down to page 2, so page 2 is short and repeats
+  // one result: the scan reaches the end of BookStack's results with 149 of its 150 checked.
+  const shifting = ranked(150, rank => [3, 100, 120].includes(rank) ? 5 : 1);
+  const shifted = await mockSearch(shifting, {
+    beforeSearch: (request) => {
+      if (request === 2) [shifting[99], shifting[100]] = [shifting[100], shifting[99]];
+    },
+  });
+  try {
+    const out = await shifted.client.searchPages('vpn', { bookId: 5 });
+    assert.deepEqual(shifted.pages(), [{ count: '100', page: '1' }, { count: '100', page: '2' }]);
+    assert.deepEqual(ids(out), [4, 121]);
+    // A match was never checked, so the number in the book is not known. Nothing follows the
+    // results checked, and the scan limit was not reached.
+    assert.deepEqual(out.book_filter, { book_id: 5, scanned: 149 });
+    assert.equal('total' in out, false);
+    assert.equal(out.returned, 2);
+    assert.equal(out.next_offset, null);
+    assert.deepEqual(shifted.refused, []);
+  } finally {
+    await close(shifted.server);
+  }
+
+  // BookStack counts 700 matches. Book 5 holds every 50th, and the window of 10 is filled by
+  // the 500th result checked: more may follow, but the next window finds the scan limit.
+  const deep = await mockSearch(ranked(700, rank => rank % 50 === 0 ? 5 : 1));
+  try {
+    const first = await deep.client.searchPages('vpn', { bookId: 5, count: 10 });
+    assert.equal(ids(first).length, 10);
+    assert.deepEqual(first.book_filter, { book_id: 5, scanned: 500 });
+    assert.equal('total' in first, false);
+    assert.equal(first.next_offset, 10);
+    const next = await deep.client.searchPages('vpn', { bookId: 5, count: 10, offset: first.next_offset });
+    assert.deepEqual(ids(next), []);
+    assert.equal(next.book_filter.scanned, 500);
+    assert.equal(next.book_filter.truncated, true);
+    assert.equal('total' in next, false);
+    assert.equal(next.next_offset, null);
+    assert.deepEqual(deep.refused, []);
+  } finally {
+    await close(deep.server);
+  }
+});
+
 test('search_content applies a {book_id:N} query term as a book filter instead of sending it', async () => {
   // Every fourth result is a book, which has no book_id and can never match.
   const items = ranked(300, rank => rank % 3 === 0 ? 5 : 1, rank => rank % 4 === 0 ? 'book' : rank % 4 === 1 ? 'chapter' : 'page');
