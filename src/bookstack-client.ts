@@ -986,9 +986,21 @@ export class BookStackClient {
       throw new PublicError('Write operations are disabled. Set BOOKSTACK_ENABLE_WRITE=true to enable.');
     }
     const response = await withPageEditLock(`${this.baseUrl}#${id}`, () => this.client.put(`/pages/${id}`, data));
-    return options?.includeContent !== false
-      ? await this.enhancePageResponse(response.data)
-      : await this.pageWriteReceipt(response.data);
+    const page = response.data;
+    const result = options?.includeContent !== false
+      ? await this.enhancePageResponse(page)
+      : await this.pageWriteReceipt(page);
+    // Checked as in createPage, and for the same reasons not retried.
+    if (data.priority !== undefined && !priorityMatches(page?.priority, data.priority)) {
+      return {
+        warning: `The update was saved, but BookStack returned the page with priority ` +
+          `${page?.priority ?? 'none'}, not ${data.priority}. The usual causes are an automatic sort rule on ` +
+          'the book, which reorders its pages on every save, or BookStack older than v23.08, which ignores ' +
+          'priority; sending priority again will not change it.',
+        ...result,
+      };
+    }
+    return result;
   }
 
   /**

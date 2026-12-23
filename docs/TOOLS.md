@@ -193,6 +193,8 @@ Without `priority`, BookStack adds the page after its siblings, or where the boo
 
 BookStack v23.08+ applies `priority` on create. If the created page has another priority, the response starts with a `warning`; the page was created, so do not create it again. There are two known causes, and `update_page` cannot set the priority in either case: the book has an automatic sort rule, which renumbers its contents after every save, or BookStack is older than v23.08, which ignores `priority` on page writes.
 
+`update_page` checks a `priority` it sends the same way. If the saved page has another priority, the response starts with a `warning`. The rest of the update was saved, and sending the same `priority` again will not change the result.
+
 ## Upload a gallery image
 
 Call `create_image` with an existing page ID and **exactly one** source:
