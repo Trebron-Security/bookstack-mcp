@@ -15,11 +15,33 @@ import { PublicError, logSafeError, safeError } from './util/safe-errors.js';
 // find_users for the slug. BookStack's negated form, -{created_by:X}, looks the user up
 // the same way and is skipped the same way, so it gets the same check, quoted as written.
 // BookStack trims the value before the lookup, so {created_by: 5} is checked as 5.
+//
+// SearchRunner finds a filter's handler with Str::camel('filter_' . name) and
+// method_exists, and PHP method names ignore case, so '-', '_', whitespace and case in
+// the name do not matter: {CREATED_BY:5}, { created_by:5} and {createdBy:5} all run
+// filterCreatedBy. The name is everything before the first ':' (FilterSearchOption).
+// There is no '!' negation: {!created_by:X} names no handler, so BookStack ignores it
+// and the search runs unfiltered whatever X is.
+const USER_FILTERS = new Map([
+  ['createdby', 'created_by'],
+  ['updatedby', 'updated_by'],
+  ['ownedby', 'owned_by']
+]);
+
 function validateUserIdFilters(query: string): void {
-  const re = /-?\{!?(?:created_by|updated_by|owned_by):([^}]*)\}/g;
-  for (const match of query.matchAll(re)) {
-    const [filter, value] = match;
-    if (/^\s*\d+\s*$/.test(value)) {
+  for (const match of query.matchAll(/-?\{([^}:\n]*)(?::([^}\n]*))?\}/g)) {
+    const [filter, name, value] = match;
+    const bang = /^\s*!/.test(name);
+    const canonical = USER_FILTERS.get(name.replace(/^\s*!/, '').replace(/[-_\s]/g, '').toLowerCase());
+    if (!canonical) continue;
+    if (bang) {
+      throw new PublicError(
+        `Search filter ${filter} has no effect: BookStack has no '!' negation and ignores the ` +
+        `filter, so the search would run unfiltered. To exclude a user's content, use ` +
+        `-{${canonical}:...} with the user's slug or 'me'.`
+      );
+    }
+    if (value !== undefined && /^\s*\d+\s*$/.test(value)) {
       throw new PublicError(
         `Search filter ${filter} takes a user slug or 'me', not a numeric user ID — ` +
         `BookStack resolves these filters by slug and silently returns unfiltered results for ` +

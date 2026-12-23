@@ -34,7 +34,7 @@ Start with the first step that fails. Keep tokens and secrets out of screenshots
 | Missing books/pages | Check the effective token account's visibility. Entra readers/writers normally use shared accounts, not personal BookStack identities |
 | WYSIWYG page empty / Markdown fallback fails | Grant **Export Content**. Compare `get_page` with `format: "raw"` to distinguish source access from export access |
 | User lookup / recycle-bin access denied | These need administrative permissions; ordinary reading does not. Avoid elevating the general reading account just to make every tool succeed |
-| Numeric author filter rejected | Use a user slug or `me` in `{created_by:…}`, `{updated_by:…}`, `{owned_by:…}`. Resolve via `find_users` if permitted |
+| Author filter rejected | Use a user slug or `me` in `{created_by:…}`, `{updated_by:…}`, `{owned_by:…}`, not a numeric ID. Resolve via `find_users` if permitted. To leave out a user's content, write `-{created_by:…}`; BookStack has no `!` negation |
 | Content cut off | Follow `content_next_offset` using the same format until `null`. Search/list previews are not complete source |
 | Attributes/includes lost after editing | Use `format: "raw"` for WYSIWYG source, not rendered `html`. Recover original source from page history if necessary |
 | Markdown source disappeared | Saving `html` clears Markdown. Restore from history and edit Markdown pages via `markdown` |

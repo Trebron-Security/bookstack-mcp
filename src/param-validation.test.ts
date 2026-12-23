@@ -107,7 +107,14 @@ test('tool arguments are checked before they reach BookStack', async (t) => {
         ['search_pages', 'runbook -{updated_by:7}', '-{updated_by:7}'],
         // BookStack trims the value, so spaces around a numeric ID still miss every slug.
         ['search_content', 'runbook {created_by: 5}', '{created_by: 5}'],
-        ['search_pages', 'runbook -{owned_by: 12 }', '-{owned_by: 12 }']
+        ['search_pages', 'runbook -{owned_by: 12 }', '-{owned_by: 12 }'],
+        // BookStack finds the handler with Str::camel and method_exists, which ignore
+        // case, '-', '_' and spaces in the name, so these still run the user filter.
+        ['search_content', 'runbook {CREATED_BY:5}', '{CREATED_BY:5}'],
+        ['search_pages', 'runbook { created_by:5}', '{ created_by:5}'],
+        ['search_content', 'runbook {updated_by :7}', '{updated_by :7}'],
+        ['search_content', 'runbook -{Owned-By:12}', '-{Owned-By:12}'],
+        ['search_pages', 'runbook {updatedBy:7}', '{updatedBy:7}']
       ];
       for (const [name, searchQuery, filter] of refused) {
         const { result, requests: sent } = await call(name, { query: searchQuery });
@@ -118,11 +125,34 @@ test('tool arguments are checked before they reach BookStack', async (t) => {
       }
 
       for (const searchQuery of ['runbook {created_by:me}', 'runbook -{created_by:jane-doe} -{owned_by:me}',
-        'runbook {updated_by: jane-doe}']) {
+        'runbook {updated_by: jane-doe}', 'runbook {CREATED_BY:jane-doe}', 'runbook {in_name:5}']) {
         const { result, requests: sent } = await call('search_content', { query: searchQuery });
         assert.notEqual(result.isError, true, JSON.stringify(result));
         assert.equal(new URL(sent[0], base).searchParams.get('query'), searchQuery);
       }
+    });
+
+    // BookStack has no '!' negation: {!created_by:X} names no filter handler, so
+    // BookStack ignores it and the search runs unfiltered, whatever X is.
+    await t.test("author filters negated with '!' are refused", async () => {
+      const refused: Array<[string, string, string, string]> = [
+        ['search_content', 'runbook {!created_by:jane-doe}', '{!created_by:jane-doe}', 'created_by'],
+        ['search_pages', 'runbook {!updated_by:me}', '{!updated_by:me}', 'updated_by'],
+        ['search_content', 'runbook {!owned_by:12}', '{!owned_by:12}', 'owned_by'],
+        ['search_content', 'runbook -{ !OWNED_BY:me}', '-{ !OWNED_BY:me}', 'owned_by']
+      ];
+      for (const [name, searchQuery, filter, canonical] of refused) {
+        const { result, requests: sent } = await call(name, { query: searchQuery });
+        assert.equal(result.isError, true, `${name} ${searchQuery} must be refused`);
+        const text = (result.content as any)[0].text as string;
+        assert.ok(text.includes(`Search filter ${filter} has no effect`), text);
+        assert.ok(text.includes(`-{${canonical}:...}`), text);
+        assert.deepEqual(sent, [], `${name} ${searchQuery} must not call BookStack`);
+      }
+
+      const { result, requests: sent } = await call('search_content', { query: 'runbook {!is_template}' });
+      assert.notEqual(result.isError, true, JSON.stringify(result));
+      assert.equal(new URL(sent[0], base).searchParams.get('query'), 'runbook {!is_template}');
     });
   } finally {
     await client.close();
