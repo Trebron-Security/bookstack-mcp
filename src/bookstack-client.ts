@@ -15,7 +15,8 @@ import { PublicError, logSafeError, safeError } from './util/safe-errors.js';
 // find_users for the slug. BookStack's negated form, -{created_by:X}, looks the user up
 // the same way and is skipped the same way, so it gets the same check, quoted as written.
 // BookStack trims the value before the lookup, so {created_by: 5} is checked as 5.
-// It compares the value with 'me' before trimming it, though, and exactly, so
+// PHP's trim() removes NUL as well as white space, so the checks below read both as
+// padding. It compares the value with 'me' before trimming it, though, and exactly, so
 // {created_by: me} and {created_by:ME} look 'me' up as a user slug instead of meaning the
 // token's own user. With no value, {created_by} or {created_by:}, it looks up the empty
 // slug and finds no one. Both forms are refused too.
@@ -118,13 +119,13 @@ function validateUserIdFilters(query: string): void {
         `-{${canonical}:...} with the user's slug or 'me'.`
       );
     }
-    if (/^\s*$/.test(value)) {
+    if (/^[\s\0]*$/.test(value)) {
       throw new PublicError(
         `Search filter ${filter} names no user: BookStack skips an author filter without a ` +
         `value and returns unfiltered results. Give a user slug or 'me', as in {${canonical}:me}.`
       );
     }
-    if (value !== 'me' && /^\s*me\s*$/i.test(value)) {
+    if (value !== 'me' && /^[\s\0]*me[\s\0]*$/i.test(value)) {
       throw new PublicError(
         `Search filter ${filter} does not mean the token's own user: BookStack reads 'me' only ` +
         `when it is written exactly so, in lower case with no spaces, as in {${canonical}:me}. ` +
@@ -132,7 +133,7 @@ function validateUserIdFilters(query: string): void {
         `user has it.`
       );
     }
-    if (/^\s*\d+\s*$/.test(value)) {
+    if (/^[\s\0]*\d+[\s\0]*$/.test(value)) {
       throw new PublicError(
         `Search filter ${filter} takes a user slug or 'me', not a numeric user ID — ` +
         `BookStack resolves these filters by slug and silently returns unfiltered results for ` +

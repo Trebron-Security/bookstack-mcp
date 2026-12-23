@@ -119,6 +119,8 @@ test('tool arguments are checked before they reach BookStack', async (t) => {
         // BookStack trims the value, so spaces around a numeric ID still miss every slug.
         ['search_content', 'runbook {created_by: 5}', '{created_by: 5}'],
         ['search_pages', 'runbook -{owned_by: 12 }', '-{owned_by: 12 }'],
+        // PHP's trim() removes NUL too.
+        ['search_content', 'runbook {created_by:5\0}', '{created_by:5\0}'],
         // BookStack finds the handler with Str::camel and method_exists, which ignore
         // case, '-', '_' and spaces in the name, so these still run the user filter.
         ['search_content', 'runbook {CREATED_BY:5}', '{CREATED_BY:5}'],
@@ -176,7 +178,10 @@ test('tool arguments are checked before they reach BookStack', async (t) => {
         ['search_content', 'runbook -{owned_by: }', '-{owned_by: }', 'names no user'],
         ['search_content', 'runbook {created_by: me}', '{created_by: me}', "does not mean the token's own user"],
         ['search_pages', 'runbook -{updated_by:me }', '-{updated_by:me }', "does not mean the token's own user"],
-        ['search_content', 'runbook {owned_by:ME}', '{owned_by:ME}', "does not mean the token's own user"]
+        ['search_content', 'runbook {owned_by:ME}', '{owned_by:ME}', "does not mean the token's own user"],
+        // PHP's trim() removes NUL too, so these are an empty slug and the slug 'me'.
+        ['search_pages', 'runbook {created_by:\0}', '{created_by:\0}', 'names no user'],
+        ['search_content', 'runbook {updated_by:\0me}', '{updated_by:\0me}', "does not mean the token's own user"]
       ];
       for (const [name, searchQuery, filter, reason] of refused) {
         const { result, requests: sent } = await call(name, { query: searchQuery });
