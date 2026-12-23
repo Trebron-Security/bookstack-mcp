@@ -786,7 +786,7 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
             name: z.string(),
             value: z.string()
           }).strict()).optional().describe("Tags for the chapter"),
-          allow_duplicate: z.boolean().optional().describe("Defaults to false. Names match ignoring case and surrounding spaces. Set true to create a chapter even though the book already has one with the same name.")
+          allow_duplicate: z.boolean().optional().describe("Defaults to false. Names match ignoring case, surrounding spaces and Unicode normalization (NFC). Set true to create a chapter even though the book already has one with the same name.")
         }
       },
       async (args) => {

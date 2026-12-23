@@ -195,7 +195,7 @@ To move into a chapter, provide that chapter's ID and its book ID. `priority` is
 
 ### Create a chapter
 
-BookStack lets one book hold several chapters with the same name, so a repeated or retried create can add a second chapter and split pages between the two. To prevent that, `create_chapter` lists the book's chapters first and refuses a name that is already in use, ignoring case and spaces at either end:
+BookStack lets one book hold several chapters with the same name, so a repeated or retried create can add a second chapter and split pages between the two. To prevent that, `create_chapter` lists the book's chapters first and refuses a name that is already in use. Names match ignoring case, spaces at either end, and how accented letters are encoded (both names are put in Unicode NFC before they are compared):
 
 ```json
 {"book_id": 12, "name": "Runbooks"}

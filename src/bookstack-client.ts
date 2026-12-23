@@ -61,9 +61,17 @@ function withPageEditLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
   return withKeyedLock(pageEditLocks, key, fn);
 }
 
-/** BookStack trims names on save; compare them the way a reader would. */
+/**
+ * A name as a reader sees it: BookStack trims names on save, case is ignored, and
+ * names are put in Unicode NFC. BookStack stores names as sent, so "é" typed as one
+ * code point and as "e" plus a combining accent look the same but differ as text.
+ */
+function entityNameKey(name: string): string {
+  return name.normalize('NFC').trim().toLowerCase();
+}
+
 function sameEntityName(a: unknown, b: string): boolean {
-  return typeof a === 'string' && a.trim().toLowerCase() === b.trim().toLowerCase();
+  return typeof a === 'string' && entityNameKey(a) === entityNameKey(b);
 }
 
 // 500 is BookStack's default API_MAX_ITEM_COUNT. 20 pages covers 10,000 chapters
@@ -913,7 +921,7 @@ export class BookStackClient {
     });
   }
 
-  /** The book's first chapter with this name, ignoring case and surrounding spaces. */
+  /** The book's first chapter with this name, compared with sameEntityName. */
   private async findChapterByName(bookId: number, name: string): Promise<Chapter | undefined> {
     let offset = 0;
     let total: unknown;

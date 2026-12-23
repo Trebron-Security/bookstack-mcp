@@ -55,6 +55,9 @@ test('create_chapter refuses a duplicate name in the same book unless allow_dupl
   for (let i = 1; i <= 250; i++) {
     chapters.push({ id: 6000 + i, book_id: 6, name: i === 230 ? 'Appendix' : `Section ${i}`, slug: `section-${i}`, priority: i });
   }
+  // Book 7 holds accented names, one stored composed (NFC) and one decomposed (NFD).
+  chapters.push({ id: 7001, book_id: 7, name: 'Caf\u00e9', slug: 'cafe', priority: 1 });
+  chapters.push({ id: 7002, book_id: 7, name: 'Re\u0301sume\u0301', slug: 'resume', priority: 2 });
   const listings: URLSearchParams[] = [];
   const posts: any[] = [];
 
@@ -123,6 +126,13 @@ test('create_chapter refuses a duplicate name in the same book unless allow_dupl
     assert.equal(shortPages.isError, true, JSON.stringify(shortPages));
     assert.match(errorText(shortPages), /chapter id 6230\b/);
     assert.deepEqual(listings.map(params => params.get('offset')), ['0', '100', '200']);
+
+    // A name that looks the same is the same name, whichever Unicode form either side uses.
+    for (const [name, id] of [['Cafe\u0301', 7001], [' CAF\u00c9 ', 7001], ['R\u00e9sum\u00e9', 7002], ['RE\u0301SUME\u0301', 7002]] as const) {
+      const refused = await call({ book_id: 7, name });
+      assert.equal(refused.isError, true, `${JSON.stringify(name)}: ${JSON.stringify(refused)}`);
+      assert.match(errorText(refused), new RegExp(`chapter id ${id}\\b`));
+    }
     assert.equal(posts.length, 0, 'a refused create must not reach BookStack');
 
     // A chapter of that name in another book does not count, and a short page ends the listing.
