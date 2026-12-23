@@ -23,16 +23,20 @@ const LISTENING_MESSAGE = 'bookstack-mcp-test:listening';
  * Polls `check` until it returns a truthy value, which is returned. Use this
  * instead of a fixed sleep for anything that finishes in the background: a
  * concurrent run of the suite can slow every timer and disk operation.
+ *
+ * The deadline is read from performance.now() and the polls sleep through the
+ * named node:timers/promises import, neither of which node:test's mock timers
+ * replace, so it still gives up on time in a test that mocks Date.
  */
 export async function waitFor<T>(
   check: () => T | Promise<T>,
   { timeoutMs = 30_000, intervalMs = 20, what = 'condition' }: { timeoutMs?: number; intervalMs?: number; what?: string } = {}
 ): Promise<T> {
-  const deadline = Date.now() + timeoutMs;
+  const deadline = performance.now() + timeoutMs;
   for (;;) {
     const value = await check();
     if (value) return value;
-    if (Date.now() >= deadline) throw new Error(`Timed out after ${timeoutMs} ms waiting for ${what}`);
+    if (performance.now() >= deadline) throw new Error(`Timed out after ${timeoutMs} ms waiting for ${what}`);
     await sleep(intervalMs);
   }
 }

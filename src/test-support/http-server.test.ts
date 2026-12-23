@@ -22,6 +22,15 @@ test('waitFor returns the first truthy result and gives up at its deadline', asy
     /Timed out after 30 ms waiting for nothing/);
 });
 
+// The expiry tests mock Date and the global timers. A deadline read from Date.now()
+// never arrives there, so a condition that never held hung the suite instead of failing.
+// The test timeout turns a regression into a failure rather than a hang.
+test('waitFor still gives up at its deadline while Date and the timers are mocked', { timeout: 10_000 }, async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
+  await assert.rejects(waitFor(() => false, { timeoutMs: 50, intervalMs: 5, what: 'nothing' }),
+    /Timed out after 50 ms waiting for nothing/);
+});
+
 test('servers started together take OS-assigned ports and report the port actually bound', async () => {
   const servers = await Promise.all([startHttpServer({ env }), startHttpServer({ env })]);
   try {
