@@ -19,7 +19,8 @@ test('book and chapter text exports refuse empty content and report BookStack er
       return;
     }
     res.writeHead(200, { 'Content-Type': 'text/plain' });
-    res.end(match[2] === '4' ? '' : `Exported ${req.url}`);
+    // Item 10 is an empty item named 0: BookStack's plain text export is its name and a blank line.
+    res.end(match[2] === '4' ? '' : match[2] === '10' ? '0\n\n' : `Exported ${req.url}`);
   });
   await new Promise<void>(resolve => api.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${(api.address() as any).port}`;
@@ -44,6 +45,10 @@ test('book and chapter text exports refuse empty content and report BookStack er
         // BookStack's status is kept and its response body is left out.
         assert.deepEqual(await call(tool, 7, format), { isError: true, text: 'BookStack request failed (HTTP 403; ERR_BAD_REQUEST)' });
       }
+    }
+    // An export that reads as JSON is returned as written, not parsed and refused as empty.
+    for (const tool of ['export_chapter', 'export_book']) {
+      assert.deepEqual(await call(tool, 10, 'plaintext'), { isError: false, text: '0\n\n' }, tool);
     }
   } finally {
     await client.close();
