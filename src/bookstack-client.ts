@@ -59,6 +59,15 @@ function checkSearchQueryLength(query: string): void {
 // only, and it cannot match `}`, so it never reads past the end of the term.
 const BOOK_ID_TERM_HEAD = /\s*(!\s*)?book_id\s*:/iy;
 
+// BookStack splits a filter term at its first `:` and keeps the name and value as written,
+// so only a term that starts exactly `{type:` chooses types. It splits the value at `|`,
+// searches the content types named exactly, skips any other name, and uses the last such
+// term in the query. A `-` before the term does not exclude: its types are still searched.
+const TYPE_TERM_HEAD = 'type:';
+const CONTENT_TYPES = new Set(['bookshelf', 'book', 'chapter', 'page']);
+// Books and shelves have no book_id, so a book filter can never keep them.
+const OUTSIDE_BOOK_TYPES = new Set(['bookshelf', 'book']);
+
 const LINE_BREAKS = new Set(['\n', '\r', '\u2028', '\u2029']);
 
 /**
@@ -83,6 +92,10 @@ function readPhrase(query: string, open: number): { close: number; stop: number 
  * caller's intent is applied rather than dropped. A book_id parameter and the query
  * must agree on the book.
  *
+ * With a book to filter on, the {type:...} term BookStack applies is fitted to it: books
+ * and shelves never belong to a book, so a term naming only those is refused, and they
+ * are dropped from one that also names pages or chapters, where they would use up the scan.
+ *
  * Quoted phrases and [tags] are kept as written: BookStack reads them before filters, so
  * a {...} inside one is part of the phrase or tag, not a filter. The query is read once,
  * left to right, so the time taken grows only in step with its length.
@@ -98,6 +111,8 @@ export function resolveBookScope(query: string, bookId?: number): { query: strin
     if (end > copied) pieces.push({ text: query.slice(copied, end), exact: false });
   };
   let removed = false;
+  // The last {type:...} term outside phrases and tags, the one BookStack applies.
+  let typeTerm: { piece: { text: string; exact: boolean }; dash: boolean } | undefined;
   // Each opening character is looked for again only where it could still be closed, so
   // the query is read in one pass: once `[` or `{` has nothing to close it, no later one
   // has either, and a quote before phraseFrom cannot open a phrase (see readPhrase).
@@ -130,6 +145,15 @@ export function resolveBookScope(query: string, bookId?: number): { query: strin
       filters = false;
       continue;
     }
+    if (query.startsWith(TYPE_TERM_HEAD, i + 1)) {
+      copyTo(i);
+      const piece = { text: query.slice(i, nextBrace + 1), exact: true };
+      pieces.push(piece);
+      typeTerm = { piece, dash: query[i - 1] === '-' };
+      copied = nextBrace + 1;
+      i = nextBrace;
+      continue;
+    }
     BOOK_ID_TERM_HEAD.lastIndex = i + 1;
     const head = BOOK_ID_TERM_HEAD.exec(query);
     if (!head) continue;
@@ -160,8 +184,10 @@ export function resolveBookScope(query: string, bookId?: number): { query: strin
     );
   }
   const [scoped] = ids;
-  if (!removed) return { query, bookId: scoped };
+  const narrowed = scoped !== undefined && typeTerm !== undefined && fitTypeTermToBook(typeTerm.piece, typeTerm.dash);
+  if (!removed && !narrowed) return { query, bookId: scoped };
   copyTo(query.length);
+  if (!removed) return { query: pieces.map((piece) => piece.text).join(''), bookId: scoped };
   // Close the gap a removed term left, without touching spacing inside a phrase or tag.
   let stripped = '';
   let loose = '';
@@ -175,6 +201,28 @@ export function resolveBookScope(query: string, bookId?: number): { query: strin
   }
   stripped += loose.replace(/\s{2,}/g, ' ');
   return { query: stripped.trim(), bookId: scoped };
+}
+
+/**
+ * Fits a {type:...} term to a book filter. A term whose content types are all books or
+ * shelves is refused; books and shelves are dropped from one that also names pages or
+ * chapters. Returns whether the term was changed.
+ */
+function fitTypeTermToBook(piece: { text: string }, dash: boolean): boolean {
+  const named = piece.text.slice(1 + TYPE_TERM_HEAD.length, -1).split('|');
+  const searched = named.filter((type) => CONTENT_TYPES.has(type));
+  if (searched.length > 0 && searched.every((type) => OUTSIDE_BOOK_TYPES.has(type))) {
+    const term = `${dash ? '-' : ''}${piece.text}`.slice(0, 40);
+    throw new PublicError(
+      `Search term ${term} cannot be combined with book_id: only pages and chapters belong to a book. ` +
+      (dash ? 'BookStack does not exclude types: it searches the types a -{type:...} term names. ' : '') +
+      `Remove the term, or name page or chapter in it.`
+    );
+  }
+  const kept = named.filter((type) => !OUTSIDE_BOOK_TYPES.has(type));
+  if (kept.length === named.length) return false;
+  piece.text = `{${TYPE_TERM_HEAD}${kept.join('|')}}`;
+  return true;
 }
 
 function searchCount(count?: number): number {
