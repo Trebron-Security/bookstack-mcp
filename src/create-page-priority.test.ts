@@ -9,10 +9,11 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 // a page that must sort first needs no second update_page call. When the saved page has
 // another priority (an older BookStack, or a book whose sort rule renumbers its pages),
 // the caller is told, and no follow-up write is attempted because it would not stick.
-test('create_page sets priority in the create request and reports when BookStack does not keep it', async () => {
+// update_page checks a priority it sends the same way.
+test('create_page and update_page report when BookStack does not keep the priority sent', async () => {
   const requests: { method: string; path: string; body?: any }[] = [];
-  // How the mock BookStack stores priority on create: apply it as asked, return it as a
-  // numeric string, ignore it and append the page last, or leave it out of the response.
+  // How the mock BookStack stores priority on create and update: apply it as asked, return
+  // it as a numeric string, ignore it (the page stays last), or leave it out of the response.
   let mode: 'apply' | 'string' | 'ignore' | 'missing' = 'apply';
   const api = createServer(async (req, res) => {
     res.setHeader('Content-Type', 'application/json');
@@ -30,6 +31,16 @@ test('create_page sets priority in the create request and reports when BookStack
         revision_count: 1, updated_at: '2026-12-04T00:00:00.000000Z', tags: [], ...rest,
         ...(mode === 'missing' ? {} : { priority }),
         raw_html: body.html, html: body.html, markdown: '', text: 'entry'
+      }));
+    } else if (req.method === 'PUT' && path === '/api/pages/5') {
+      const asked = body.priority;
+      const priority = mode === 'ignore' || asked === undefined ? 7 : mode === 'string' ? String(asked) : asked;
+      const { priority: _p, ...rest } = body;
+      res.end(JSON.stringify({
+        id: 5, book_id: 2, chapter_id: 3, slug: 'entry', name: 'Entry', draft: false, editor: 'wysiwyg',
+        revision_count: 2, updated_at: '2026-12-05T00:00:00.000000Z', tags: [], ...rest,
+        ...(mode === 'missing' ? {} : { priority }),
+        raw_html: '<p>entry</p>', html: '<p>entry</p>', markdown: '', text: 'entry'
       }));
     } else if (path.startsWith('/api/pages')) {
       res.statusCode = 500;
@@ -57,6 +68,11 @@ test('create_page sets priority in the create request and reports when BookStack
     assert.notEqual(result.isError, true, JSON.stringify(result));
     const text = (result.content as any[])[0].text as string;
     return { text, json: JSON.parse(text) };
+  };
+  const update = async (args: Record<string, unknown>) => {
+    const result = await client.callTool({ name: 'update_page', arguments: { id: 5, ...args } });
+    assert.notEqual(result.isError, true, JSON.stringify(result));
+    return JSON.parse((result.content as any[])[0].text);
   };
   try {
     await client.connect(transport);
@@ -120,6 +136,37 @@ test('create_page sets priority in the create request and reports when BookStack
       assert.equal(invalid.isError, true, `priority ${priority} should be rejected`);
     }
     assert.equal(requests.length, 0, 'invalid priority must not reach BookStack');
+
+    // update_page: a priority that was kept, including as a numeric string, has no warning.
+    mode = 'apply';
+    const reordered = await update({ priority: '2' });
+    assert.deepEqual(requests, [{ method: 'PUT', path: '/api/pages/5', body: { priority: 2 } }]);
+    assert.equal(reordered.priority, 2);
+    assert.equal('warning' in reordered, false);
+    mode = 'string';
+    assert.equal('warning' in await update({ priority: 4, include_content: false }), false);
+
+    // Without priority there is nothing to compare, whatever BookStack returns.
+    mode = 'ignore';
+    assert.equal('warning' in await update({ name: 'Renamed' }), false);
+
+    // Not kept: the rest of the update was saved, the warning comes first, and nothing
+    // else is written.
+    requests.length = 0;
+    const kept = await update({ priority: 0, name: 'Renamed again' });
+    assert.equal(Object.keys(kept)[0], 'warning');
+    assert.match(kept.warning, /update was saved, but BookStack returned the page with priority 7, not 0\./);
+    assert.match(kept.warning, /automatic sort rule.*sending priority again will not change it/);
+    assert.equal(kept.name, 'Renamed again');
+    assert.equal(kept.priority, 7);
+    assert.deepEqual(requests.map(r => r.method), ['PUT']);
+
+    const keptReceipt = await update({ priority: 0, include_content: false });
+    assert.equal(Object.keys(keptReceipt)[0], 'warning');
+    assert.equal('content' in keptReceipt, false);
+
+    mode = 'missing';
+    assert.match((await update({ priority: 0, include_content: false })).warning, /priority none, not 0/);
   } finally {
     await client.close();
     await transport.close();
