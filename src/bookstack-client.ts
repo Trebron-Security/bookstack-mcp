@@ -415,18 +415,25 @@ export class BookStackClient {
     if (entry.warm) return entry.warm;
 
     entry.warm = (async () => {
+      // BookStack lowers count to its API_MAX_ITEM_COUNT setting (500 by default),
+      // so a page can hold fewer books than asked for and still not be the last.
+      // Page on by the books received until BookStack's total is reached.
       const pageSize = 500;
-      const maxPages = 20; // safety cap (10k books) — huge wikis fall back to lazy fills
+      const maxPages = 20; // safety cap (10k books at 500 a page) — huge wikis fall back to lazy fills
       try {
+        let offset = 0;
         for (let page = 0; page < maxPages; page++) {
           const response = await this.client.get('/books', {
-            params: { count: pageSize, offset: page * pageSize }
+            params: { count: pageSize, offset }
           });
           const books: Book[] = response.data?.data ?? [];
           for (const book of books) {
             if (book?.id != null) entry.cache.set(book.id, book.slug || String(book.id));
           }
-          if (books.length < pageSize) break;
+          offset += books.length;
+          const total = response.data?.total;
+          // Without a total to go by, a short page is taken as the last.
+          if (books.length === 0 || (typeof total === 'number' ? offset >= total : books.length < pageSize)) break;
         }
       } catch {
         // Non-fatal: leave the cache partially warm; getBookSlug lazily fills gaps.
