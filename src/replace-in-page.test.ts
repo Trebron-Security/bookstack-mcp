@@ -178,6 +178,8 @@ test('replace_in_page edits one exact occurrence and preserves everything else',
       const batch = await ok({ id: 15, edits: [{ old_text: 'Second', new_text: 'Second, edited' }] });
       assert.equal(batch.format, 'html');
       assert.deepEqual(lastWrite().body, { html: '<p id="bkmrk-a">Saved as HTML, edited</p>\n<p id="bkmrk-b">Second, edited</p>' });
+      // A miss points at the stored source by the same rule, not by the editor column.
+      await fails({ id: 15, old_text: 'Missing', new_text: 'x' }, /format "markdown" for pages with stored Markdown, "raw" for pages stored as HTML, whatever their editor/);
     });
 
     await t.test('an empty Markdown page still reports not found and writes nothing', async () => {
