@@ -26,6 +26,11 @@ const MATCH_CONTEXT = 32;
 const isHighSurrogate = (code: number) => code >= 0xd800 && code <= 0xdbff;
 const isLowSurrogate = (code: number) => code >= 0xdc00 && code <= 0xdfff;
 
+// An ellipsis already in the text: BookStack's own "..." where its preview skips text, or
+// one the item's text holds.
+const STARTS_WITH_ELLIPSIS = /^(?:\.\.\.|\u2026)/;
+const ENDS_WITH_ELLIPSIS = /(?:\.\.\.|\u2026)$/;
+
 /**
  * An HTML snippet as plain text, with where its first highlighted (<strong>) span falls in
  * that text. Tags are removed without adding a space, since highlighting can wrap part of a
@@ -71,7 +76,8 @@ function readSnippet(html: string): { text: string; match?: { start: number; end
 /**
  * An HTML snippet as compact plain text: tags removed, character references decoded and
  * whitespace collapsed. Text longer than `maxChars` is cut to about that many characters,
- * at spaces when they are near, with "..." marking each cut.
+ * at spaces when they are near and never inside a character or a "...", with "..." marking
+ * each cut unless the text kept already has an ellipsis there.
  *
  * The cut keeps the start of the text unless that would drop the first highlighted term, or
  * leave less than MATCH_CONTEXT characters after it. BookStack pads a preview before its
@@ -91,6 +97,12 @@ export function htmlSnippetToText(html: string, maxChars: number): string {
       if (space !== -1 && space < Math.min(match.start, from + maxChars * 0.25)) from = space + 1;
       else if (isLowSurrogate(text.charCodeAt(from))) from++;
     }
+    // Nor inside a run of dots such as "...", which the mark would only lengthen.
+    if (from > 0 && text[from - 1] === '.' && text[from] === '.') {
+      let end = from;
+      while (text[end] === '.') end++;
+      if (end <= match.start) from = end;
+    }
   }
   const limit = from + maxChars;
   let cut = text.length;
@@ -99,7 +111,15 @@ export function htmlSnippetToText(html: string, maxChars: number): string {
     if (cut < from + maxChars * 0.75 || (match && cut < match.end)) cut = limit;
     // Do not split a character outside the Basic Multilingual Plane.
     if (isHighSurrogate(text.charCodeAt(cut - 1))) cut--;
+    // Nor a run of dots such as "...", which the mark would only lengthen.
+    if (text[cut] === '.' && text[cut - 1] === '.') {
+      let start = cut - 1;
+      while (start > from && text[start - 1] === '.') start--;
+      if (start > from && (!match || start >= match.end)) cut = start;
+    }
   }
   const kept = text.slice(from, cut).trim();
-  return `${from > 0 ? '...' : ''}${kept}${cut < text.length ? '...' : ''}`;
+  const before = from > 0 && !STARTS_WITH_ELLIPSIS.test(kept) ? '...' : '';
+  const after = cut < text.length && !ENDS_WITH_ELLIPSIS.test(kept) ? '...' : '';
+  return `${before}${kept}${after}`;
 }
