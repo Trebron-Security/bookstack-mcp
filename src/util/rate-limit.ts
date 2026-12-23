@@ -1,5 +1,5 @@
 import { AxiosAdapter, AxiosError } from 'axios';
-import { setTimeout as sleep } from 'node:timers/promises';
+import timersPromises from 'node:timers/promises';
 import { Semaphore } from './semaphore.js';
 import { PublicError } from './safe-errors.js';
 
@@ -69,7 +69,8 @@ export function rateLimitedAdapter(adapter: AxiosAdapter, limiter: Semaphore, bu
             throw new BookStackRateLimitError(delay);
           }
           console.error(`BookStack rate limited (429); retry ${retry + 1}/${MAX_RETRIES} in ${delay}ms`);
-          await sleep(delay, undefined, { signal: controller.signal });
+          // Looked up on the module object at call time so node:test's mock timers reach it.
+          await timersPromises.setTimeout(delay, undefined, { signal: controller.signal });
         }
       }
     } catch (error) {
