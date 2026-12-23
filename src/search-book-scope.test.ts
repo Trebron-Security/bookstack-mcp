@@ -353,6 +353,53 @@ test('book filters that cannot be applied are refused before BookStack is called
   }
 });
 
+test('with a book filter, a {type:...} term naming only books or shelves is refused and a mixed one is narrowed', async () => {
+  const { server, client, requests, refused } = await mockSearch(ranked(10, () => 5));
+  try {
+    const refusals: [() => Promise<unknown>, RegExp][] = [
+      [() => client.searchContent('vpn {type:book}', { bookId: 5 }), /Search term \{type:book\} cannot be combined with book_id: only pages and chapters/],
+      [() => client.searchContent('{book_id:5} vpn {type:bookshelf|book}'), /Search term \{type:bookshelf\|book\} cannot be combined with book_id/],
+      [() => client.searchPages('vpn {type:book}', { bookId: 5 }), /\{type:book\} cannot be combined with book_id/],
+      // BookStack searches the types a -{type:...} term names; it cannot exclude them.
+      [() => client.searchPages('vpn -{type:bookshelf}', { bookId: 5 }), /Search term -\{type:bookshelf\} .*does not exclude types/],
+      // BookStack skips names that are not content types, so this searches books only.
+      [() => client.searchContent('vpn {type:book|pages}', { bookId: 5 }), /cannot be combined with book_id/],
+      // BookStack applies the last {type:...} term, which comes after the type option's.
+      [() => client.searchContent('vpn {type:page} {type:book}', { type: 'page', bookId: 5 }), /\{type:book\} cannot be combined/],
+    ];
+    for (const [call, message] of refusals) {
+      await assert.rejects(call(), message);
+    }
+    assert.equal(requests.length, 0);
+
+    // Books and shelves are dropped from a term that also names pages or chapters, so they
+    // do not use up the scan, and the response shows the query as sent.
+    const out = await client.searchContent('vpn {type:page|book}', { bookId: 5, count: 1 });
+    assert.equal(requests[0].get('query'), 'vpn {type:page}');
+    assert.equal(out.search_query, 'vpn {type:page}');
+    assert.deepEqual(out.book_filter, { book_id: 5, scanned: 10 });
+    assert.deepEqual(resolveBookScope('{type:bookshelf|chapter|book|page} {book_id:5}  vpn'), { query: '{type:chapter|page} vpn', bookId: 5 });
+    // With no book term to take out, the rest of the query is kept as written.
+    assert.deepEqual(resolveBookScope('vpn  -{type:book|chapter}', 5), { query: 'vpn  -{type:chapter}', bookId: 5 });
+    assert.deepEqual(refused, []);
+
+    // Left alone: terms BookStack does not apply as types, a term without a book filter,
+    // and a term that names no book or shelf.
+    for (const query of [
+      '"{type:book}" [{type:book}] vpn',
+      '{Type:book} { type:book} {type :book} vpn',
+      '{type:book} {type:page} vpn',
+      '{type:page|chapter} vpn',
+      '{type:} {type:pages} vpn',
+    ]) {
+      assert.deepEqual(resolveBookScope(query, 5), { query, bookId: 5 });
+    }
+    assert.deepEqual(resolveBookScope('vpn {type:book|page}'), { query: 'vpn {type:book|page}', bookId: undefined });
+  } finally {
+    await close(server);
+  }
+});
+
 test('search counts and offsets map onto BookStack pages of at most 100', async () => {
   const { server, client, requests, refused, pages } = await mockSearch(ranked(1200, () => 1));
   const window = async (options: { count?: number; offset?: number }) => {
