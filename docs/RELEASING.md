@@ -28,6 +28,8 @@ npm audit
 npm pack --dry-run
 ```
 
+On Windows, run the HOL tests with the command in [CONTRIBUTING](../CONTRIBUTING.md#development-environment).
+
 Review package contents for private/unintended files. For packaging changes, also run `node scripts/build-mcpb.mjs` and inspect the generated bundle/manifest. Output bundles are ignored by Git.
 
 Open a PR explaining behavior, compatibility, and validation. Confirm CI/HOL Guard and the container preview before merge. Same-repository previews are amd64 testing images; they do not publish npm.
