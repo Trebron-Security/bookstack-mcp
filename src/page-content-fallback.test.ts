@@ -18,7 +18,7 @@ const INCLUDE_RENDERED = '<p id="bkmrk-a"><span>Included text from page 7</span>
 const PAGING_NOTE = /restart at offset 0/;
 const CONTENT_KEYS = ['content', 'content_offset', 'content_returned_chars', 'content_truncated', 'content_next_offset'];
 
-type ExportMode = 'refused' | 'empty' | 'error' | 'ok';
+type ExportMode = 'refused' | 'unauthorized' | 'empty' | 'error' | 'ok';
 
 test('pages with content never come back empty in another format', async (t) => {
   const pages: Record<number, any> = {};
@@ -74,6 +74,8 @@ test('pages with content never come back empty in another format', async (t) => 
     if (exportMatch) {
       if (exportMode === 'refused') {
         res.writeHead(403).end(JSON.stringify({ error: { code: 403, message: 'You do not have permission to access the requested page.' } }));
+      } else if (exportMode === 'unauthorized') {
+        res.writeHead(401).end(JSON.stringify({ error: { code: 401, message: 'No matching API token was found for the provided authorization token' } }));
       } else if (exportMode === 'error') {
         res.writeHead(500).end(JSON.stringify({ error: { code: 500, message: 'Server Error' } }));
       } else {
@@ -115,6 +117,9 @@ test('pages with content never come back empty in another format', async (t) => 
     },
     stderr: 'pipe'
   });
+  let stderr = '';
+  transport.stderr?.on('data', chunk => { stderr += chunk.toString(); });
+  const stderrLines = (pattern: RegExp) => stderr.split('\n').filter(line => pattern.test(line)).length;
   const call = async (name: string, args: Record<string, unknown>) => {
     const result = await client.callTool({ name, arguments: args });
     assert.notEqual(result.isError, true, JSON.stringify(result));
@@ -172,6 +177,16 @@ test('pages with content never come back empty in another format', async (t) => 
       assert.equal(failed.content_format, 'html');
       assert.equal(failed.content, RENDERED);
       assert.match(failed.content_note, /export failed/);
+      assert.match(failed.content_note, /a later read may return Markdown/);
+      assert.doesNotMatch(failed.content_note, /refused|permission/);
+
+      // Only a 403 is the missing Export Content permission. A 401 after a page read that
+      // worked is not, so it is reported as a failure rather than as that permission.
+      exportMode = 'unauthorized';
+      const unauthorized = await call('get_page', { id: 1 });
+      assert.equal(unauthorized.content_format, 'html');
+      assert.match(unauthorized.content_note, /export failed/);
+      assert.doesNotMatch(unauthorized.content_note, /refused|Export Content/);
     });
 
     await t.test('markdown export available: HTML pages still read as Markdown', async () => {
@@ -180,6 +195,35 @@ test('pages with content never come back empty in another format', async (t) => 
       assert.equal(page.content_format, 'markdown');
       assert.equal(page.content, EXPORTED);
       assert.equal('content_note' in page, false);
+    });
+
+    await t.test('a Markdown-editor page holding only HTML says its Markdown is an export', async () => {
+      // Saved as HTML by an account that cannot change editors: the editor is still
+      // "markdown", but BookStack cleared the Markdown, so a Markdown read is the export.
+      pages[8] = basePage(8, { editor: 'markdown', html: RENDERED, raw_html: RAW, markdown: '' });
+      exportMode = 'ok';
+      const page = await call('get_page', { id: 8 });
+      assert.equal(page.content_format, 'markdown');
+      assert.equal(page.content, EXPORTED);
+      assert.match(page.content_note, /no stored Markdown/);
+      assert.match(page.content_note, /export of its HTML/);
+      assert.match(page.content_note, /would replace the stored HTML/);
+      const meta = await call('get_page', { id: 8, include_content: false });
+      assert.equal(meta.content_note, page.content_note);
+
+      // Pages whose editor already says so, or that have no HTML to lose, get no note.
+      const wysiwyg = await call('get_page', { id: 1 });
+      assert.equal(wysiwyg.content_format, 'markdown');
+      assert.equal('content_note' in wysiwyg, false);
+      const emptyMarkdown = await call('get_page', { id: 6 });
+      assert.equal('content_note' in emptyMarkdown, false);
+
+      // Without the export the HTML substitute and its own note apply, as on WYSIWYG pages.
+      exportMode = 'refused';
+      const substituted = await call('get_page', { id: 8 });
+      assert.equal(substituted.content_format, 'html');
+      assert.match(substituted.content_note, /no Markdown source/);
+      assert.doesNotMatch(substituted.content_note, /export of its HTML/);
     });
 
     await t.test('Markdown pages are unchanged and never call the export', async () => {
@@ -393,6 +437,29 @@ test('pages with content never come back empty in another format', async (t) => 
       assert.equal('content' in receipt, false);
       assert.equal('content_format' in receipt, false);
       assert.equal('content_note' in receipt, false);
+    });
+
+    await t.test('an export refusal is logged once, other export failures on every read', async () => {
+      // A page no other test reads, so its log lines are this test's own.
+      pages[7] = basePage(7, { editor: 'wysiwyg', html: RENDERED, raw_html: RAW, markdown: '' });
+      exportMode = 'refused';
+      for (let i = 0; i < 3; i++) await call('get_page', { id: 7 });
+      await call('get_page', { id: 7, format: 'text' });
+      await call('get_page', { id: 7, include_content: false });
+
+      exportMode = 'error';
+      await call('get_page', { id: 7 });
+      await call('get_page', { id: 7 });
+      // The server writes stderr in order, so once both failures are in, every earlier line is.
+      const failures = /Markdown export fallback failed for page 7/;
+      for (let waited = 0; stderrLines(failures) < 2 && waited < 5000; waited += 20) {
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      assert.equal(stderrLines(failures), 2, 'each failure is logged');
+      // Earlier tests were refused too; the whole process logged the refusal once.
+      assert.equal(stderrLines(/refused a page export \(HTTP 403\)/), 1);
+      assert.equal(stderrLines(/Export Content/), 1);
+      assert.equal(stderrLines(/status: 403/), 0, 'refusals are not logged per read');
     });
 
     await t.test('the page resource is labelled HTML when HTML is returned', async () => {

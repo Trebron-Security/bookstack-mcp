@@ -487,7 +487,13 @@ function priorityMatches(value: unknown, requested: number): boolean {
 
 const DEFAULT_CONTENT_LIMIT = 50000;
 
-/** Why get_page could not use BookStack's Markdown export, for the note on the HTML it returns instead. */
+/**
+ * Why get_page could not use BookStack's Markdown export, for the note on the HTML it returns
+ * instead. 'refused' is HTTP 403, which BookStack returns when the API account lacks the
+ * Export Content permission (the page read just before it succeeded, so the token and page
+ * access are fine). 'failed' is any other error, such as a timeout, a rate limit or a 5xx,
+ * which a later read may not hit.
+ */
 type MarkdownExportProblem = 'refused' | 'failed' | 'empty';
 
 /**
@@ -507,7 +513,7 @@ function contentFallbackNote(format: 'markdown' | 'text', exportProblem?: Markdo
   }
   const exportPart =
     exportProblem === 'refused' ? " and BookStack refused its Markdown export, which needs the Export Content permission on the API account"
-      : exportProblem === 'failed' ? " and BookStack's Markdown export failed"
+      : exportProblem === 'failed' ? " and BookStack's Markdown export failed (for example a timeout or server error; a later read may return Markdown)"
       : exportProblem === 'empty' ? " and BookStack's Markdown export returned nothing"
       : '';
   return `This page has no Markdown source (its content is stored as HTML)${exportPart}, so its rendered HTML is returned instead.${RENDERED_SUBSTITUTE_EDIT_NOTE}`;
@@ -519,6 +525,27 @@ function contentFallbackNote(format: 'markdown' | 'text', exportProblem?: Markdo
  * read from Markdown to HTML part way, and offsets into one format mean nothing in the other.
  */
 const PAGED_FALLBACK_NOTE = ' If earlier chunks of this read had another content_format or content_total_chars, restart at offset 0.';
+
+/**
+ * The note on a Markdown read of a Markdown-editor page that holds no stored Markdown, only
+ * HTML. An account without the "change editor" permission that saves such a page as HTML
+ * leaves its editor at "markdown" and clears its Markdown, so the Markdown returned is
+ * BookStack's export of the HTML. Without a note a caller takes it for the page's source,
+ * and saving it back with update_page markdown converts the page.
+ */
+const MARKDOWN_EDITOR_EXPORT_NOTE = 'This page uses the Markdown editor but has no stored Markdown (it was last saved as HTML), so this Markdown is BookStack\'s export of its HTML. Saving Markdown with update_page would replace the stored HTML; to keep it, edit format raw and save that back as html.';
+
+// BookStack base URLs whose export refusal has already been logged. An account without
+// Export Content is refused on every Markdown or plain-text read of a page with no stored
+// Markdown, so logging each one filled stderr with the same line. Each caller still gets
+// the reason in content_note.
+const loggedExportRefusals = new Set<string>();
+
+function logExportRefusalOnce(baseUrl: string): void {
+  if (loggedExportRefusals.has(baseUrl)) return;
+  loggedExportRefusals.add(baseUrl);
+  console.error('BookStack refused a page export (HTTP 403), which needs the Export Content permission on the API account. Pages without stored Markdown are read as HTML, or as text stripped from it. Logged once per process.');
+}
 
 function hasNonBlankText(value: unknown): value is string {
   return typeof value === 'string' && value.trim() !== '';
@@ -1525,6 +1552,7 @@ export class BookStackClient {
     // back empty, enhancePageResponse returns the page's HTML instead.
     const requestedFormat = options?.format ?? 'markdown';
     let markdownExportProblem: MarkdownExportProblem | undefined;
+    let contentNote: string | undefined;
     if (requestedFormat === 'markdown' && !pageData.markdown) {
       try {
         // As text: the default JSON parsing would turn an export that happens to be valid
@@ -1532,13 +1560,22 @@ export class BookStackClient {
         const exportResponse = await this.client.get(`/pages/${id}/export/markdown`, { responseType: 'text' });
         if (hasNonBlankText(exportResponse.data)) {
           pageData.markdown = exportResponse.data;
+          // WYSIWYG pages say by their editor that Markdown is an export; a Markdown-editor
+          // page holding only HTML does not. An empty Markdown page has no HTML to replace.
+          if (pageData.editor === 'markdown' && (hasNonBlankText(pageData.raw_html) || hasNonBlankText(pageData.html))) {
+            contentNote = MARKDOWN_EDITOR_EXPORT_NOTE;
+          }
         } else {
           markdownExportProblem = 'empty';
         }
       } catch (error) {
-        const { status } = safeErrorDetails(error);
-        markdownExportProblem = status === 401 || status === 403 ? 'refused' : 'failed';
-        logSafeError(`Markdown export fallback failed for page ${id}`, error);
+        if (safeErrorDetails(error).status === 403) {
+          markdownExportProblem = 'refused';
+          logExportRefusalOnce(this.baseUrl);
+        } else {
+          markdownExportProblem = 'failed';
+          logSafeError(`Markdown export fallback failed for page ${id}`, error);
+        }
       }
     }
 
@@ -1551,7 +1588,8 @@ export class BookStackClient {
         const exportResponse = await this.client.get(`/pages/${id}/export/plaintext`, { responseType: 'text' });
         if (typeof exportResponse.data === 'string') pageData.text = exportResponse.data;
       } catch (error) {
-        logSafeError(`Plain-text export failed for page ${id}`, error);
+        if (safeErrorDetails(error).status === 403) logExportRefusalOnce(this.baseUrl);
+        else logSafeError(`Plain-text export failed for page ${id}`, error);
       }
       if (typeof pageData.text !== 'string') {
         const entities: Record<string, string> = { '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"', '&#39;': "'" };
@@ -1562,7 +1600,7 @@ export class BookStackClient {
       }
     }
 
-    return await this.enhancePageResponse(pageData, { ...options, markdownExportProblem });
+    return await this.enhancePageResponse(pageData, { ...options, markdownExportProblem, contentNote });
   }
 
   async getChapters(bookId?: number, offset = 0, count = 50): Promise<any> {
