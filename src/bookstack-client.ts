@@ -116,7 +116,7 @@ const BOOKSTACK_TRIM = new RegExp(
   `^${BOOKSTACK_TRIMMED}+|${BOOKSTACK_TRIMMED}(?<!${BOOKSTACK_TRIMMED}{2})${BOOKSTACK_TRIMMED}*$`, 'gu');
 
 /** A tag name or value as BookStack will store it, apart from the length limit. */
-function trimAsBookStack(text: string): string {
+export function trimAsBookStack(text: string): string {
   return text.replace(BOOKSTACK_TRIM, '');
 }
 

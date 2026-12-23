@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { BookStackClient, mergeTags, MAX_TAG_LENGTH } from './bookstack-client.js';
+import { BookStackClient, mergeTags, MAX_TAG_LENGTH, trimAsBookStack } from './bookstack-client.js';
 
 const tag = (name: string, value = '') => ({ name, value });
 
@@ -148,10 +148,12 @@ test('create and update tools refuse full tag lists BookStack would save cut sho
 });
 
 // A mock BookStack that follows the API's update semantics: a PUT changes only the
-// fields it sends; tags replace the whole list (trimmed, blank names dropped, in
-// order); a shelf's books change only when books is sent; a page update without
-// html or markdown keeps its content and increments revision_count.
+// fields it sends; tags replace the whole list, in order, with names and values
+// trimmed as BookStack trims them and any tag whose trimmed name is empty or "0"
+// dropped, as TagRepo drops it; a shelf's books change only when books is sent; a
+// page update without html or markdown keeps its content and increments revision_count.
 type Entity = Record<string, any>;
+const keptByBookStack = (name: string) => name !== '' && name !== '0';
 const PLURALS: Record<string, string> = { pages: 'page', books: 'book', chapters: 'chapter', shelves: 'shelf' };
 
 function seed(): Record<string, Entity> {
@@ -246,8 +248,9 @@ test('update_tags merges tags and saves only the tag list, through MCP', async (
       if (key === 'tags') {
         const column = path === '/api/books/11' ? 5 : Infinity;
         entity.tags = (value as any[])
-          .filter(t => String(t.name).trim())
-          .map((t, order) => ({ name: String(t.name).trim(), value: String(t.value ?? '').trim().slice(0, column), order }));
+          .map(t => ({ name: trimAsBookStack(String(t.name)), value: trimAsBookStack(String(t.value ?? '')).slice(0, column) }))
+          .filter(t => keptByBookStack(t.name))
+          .map((t, order) => ({ ...t, order }));
       } else {
         entity[key] = value;
       }
@@ -399,6 +402,15 @@ test('update_tags merges tags and saves only the tag list, through MCP', async (
       await fails({ type: 'page', id: 1, add: Array.from({ length: 101 }, (_, i) => ({ name: `t${i}` })) }, / at add/);
       await fails({ type: 'page', id: 1, add: [{ name: 'Source', value: 'v'.repeat(192) }] }, /add\[0\]\.value is longer than 191 characters/);
       await fails({ type: 'book', id: 2, add: [{ name: 'n'.repeat(192) }] }, /add\[0\]\.name is longer than 191 characters/);
+    });
+
+    await t.test('update_tags matches tags a full-list save stored trimmed', async () => {
+      // BookStack stores the name without the zero-width space, so the addition is already there.
+      const replaced = await client.callTool({ name: 'update_chapter', arguments: { id: 5, tags: [tag('Owner\u200b', '\u00adDocs')] } });
+      assert.notEqual(replaced.isError, true, JSON.stringify(replaced));
+      assert.deepEqual(plain('/api/chapters/5'), [tag('Owner', 'Docs')]);
+      const result = await ok({ type: 'chapter', id: 5, add: [{ name: 'Owner', value: 'Docs' }] });
+      assert.equal(result.changed, false);
     });
 
     await t.test('a full tag list with a value too long to store is refused with the same message', async () => {
