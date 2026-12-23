@@ -44,7 +44,7 @@ These 24 tools are registered in read-only mode. BookStack permissions can still
 
 Most list tools default to `offset: 0`, `count: 50`, with count capped at 500 where specified by the schema. `get_recent_changes` defaults to 30 days and 20 results, with a maximum limit of 100. `sort` and `filter` use the underlying BookStack API syntax; check your instance's `/api/docs` for supported fields.
 
-On the list, get, export and write tools, IDs, `offset` and `count` must be whole numbers. IDs start at 1 and `offset` at 0. The one exception is `update_page`'s `chapter_id`, which also takes 0. A list tool's `count` is 1 to 500. The search tools and `get_recent_changes` keep their own limits.
+On the list, get, export and write tools, IDs, `offset` and `count` must be whole numbers. So must the character `limit` of `get_page`, `get_revision` and `get_revision_changes`. IDs start at 1 and `offset` at 0. The one exception is `update_page`'s `chapter_id`, which also takes 0. A list tool's `count` is 1 to 500. The search tools and `get_recent_changes` keep their own limits.
 
 ## Write tools
 
@@ -102,7 +102,7 @@ Call `get_page`:
 
 The response has `content`, `content_format`, `content_total_chars`, `content_offset`, `content_returned_chars`, `content_truncated`, and `content_next_offset`. If `content_next_offset` is not `null`, use it for the next call with the same format. Repeat until `null`. Offsets use JavaScript string positions, not byte counts or model tokens; use the returned offset rather than estimating it.
 
-The default content limit is 50,000 characters, maximum 200,000. Supported formats are `markdown` (default), `html`, `text`, and `raw`. WYSIWYG pages use a Markdown export fallback when needed, requiring **Export Content** permission. `text` comes from BookStack's plain-text export, which starts with the page name; it needs the same permission, and without it the server strips tags from the rendered HTML instead.
+The default content limit is 50,000 characters, maximum 200,000, and `limit` must be a whole number. Supported formats are `markdown` (default), `html`, `text`, and `raw`. WYSIWYG pages use a Markdown export fallback when needed, requiring **Export Content** permission. `text` comes from BookStack's plain-text export, which starts with the page name; it needs the same permission, and without it the server strips tags from the rendered HTML instead.
 
 ## Edit without losing source or tags
 

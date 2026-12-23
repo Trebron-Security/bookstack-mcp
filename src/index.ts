@@ -327,7 +327,7 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
         id: z.coerce.number().int().min(1),
         format: z.enum(["markdown", "html", "text", "raw"]).optional().describe("Which content format to return. Defaults to markdown. 'html' is the rendered page as readers see it (includes resolved, content filtering applied); 'raw' is the stored editor HTML. 'text' is BookStack's plain-text export, starting with the page name. To edit a page, check its 'editor' field: for HTML (WYSIWYG) pages read 'raw' and send it back as update_page.html; for Markdown pages read 'markdown' and send it back as update_page.markdown, because saving html clears the stored Markdown source."),
         offset: z.coerce.number().int().min(0).optional().describe("Character offset into the content to start from (default 0)"),
-        limit: z.coerce.number().min(1).max(200000).optional().describe("Max characters of content to return (default 50000)")
+        limit: z.coerce.number().int().min(1).max(200000).optional().describe("Max characters of content to return (default 50000)")
       }
     },
     async (args) => {
@@ -619,7 +619,7 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
         id: z.coerce.number().int().min(1).describe("Revision ID from get_revisions"),
         format: z.enum(["raw", "html", "markdown"]).optional().describe("Which content format to return. Defaults to 'raw', the stored HTML. 'html' is the rendered revision; 'markdown' is empty unless the revision was saved from Markdown."),
         offset: z.coerce.number().int().min(0).optional().describe("Character offset into the content to start from (default 0)"),
-        limit: z.coerce.number().min(1).max(200000).optional().describe("Max characters of content to return (default 50000)")
+        limit: z.coerce.number().int().min(1).max(200000).optional().describe("Max characters of content to return (default 50000)")
       }
     },
     async (args) => {
@@ -641,7 +641,7 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
       inputSchema: {
         id: z.coerce.number().int().min(1).describe("Revision ID from get_revisions"),
         offset: z.coerce.number().int().min(0).optional().describe("Character offset into the diff to start from (default 0)"),
-        limit: z.coerce.number().min(1).max(200000).optional().describe("Max characters of the diff to return (default 50000)")
+        limit: z.coerce.number().int().min(1).max(200000).optional().describe("Max characters of the diff to return (default 50000)")
       }
     },
     async (args) => {

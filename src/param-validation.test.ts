@@ -67,6 +67,8 @@ test('tool arguments are checked before they reach BookStack', async (t) => {
       }
       for (const name of ['get_page', 'get_revision', 'get_revision_changes']) {
         invalid.push([name, { id: 1, offset: 1.5 }], [name, { id: 1, offset: -1 }]);
+        // The character limit is a whole number from 1 to 200,000.
+        for (const limit of [2.5, '2.5', 0, 200_001]) invalid.push([name, { id: 1, limit }]);
       }
       for (const [name, args] of invalid) {
         const { result, requests: sent } = await call(name, args);
