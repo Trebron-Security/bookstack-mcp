@@ -3,9 +3,10 @@
 //
 // Fixed ports let two overlapping runs of the suite on one host (parallel
 // worktrees, CI jobs sharing a runner) reach each other's servers. Every server
-// started here binds a port the OS hands out, and readiness comes from the
-// child's own "listening" line, never from whichever process happens to answer
-// /health on a guessed port.
+// started here binds a port the OS hands out, and readiness comes from the child
+// itself: a preload (report-address.ts) sends the address its HTTP server bound
+// over IPC. It never depends on whichever process happens to answer /health on a
+// guessed port, nor on the wording of the startup log line.
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createServer, type AddressInfo } from 'node:net';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -14,8 +15,9 @@ import { fileURLToPath } from 'node:url';
 const HOST = '127.0.0.1';
 const SERVER_ENTRY = fileURLToPath(new URL('../index.ts', import.meta.url));
 const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url));
-// Matched only once the line has ended, so a port split across two reads is never cut short.
-const LISTENING = /BookStack MCP server listening on http:\/\/127\.0\.0\.1:(\d+)\r?\n/;
+const REPORT_ADDRESS = new URL('./report-address.ts', import.meta.url).href;
+// Sent by report-address.ts once a server in the child is listening.
+const LISTENING_MESSAGE = 'bookstack-mcp-test:listening';
 
 /**
  * Polls `check` until it returns a truthy value, which is returned. Use this
@@ -72,7 +74,7 @@ export interface StartHttpServerOptions {
    * MCP_TRANSPORT, MCP_HTTP_HOST and MCP_HTTP_PORT are always set by the helper.
    */
   env: NodeJS.ProcessEnv | ((base: string) => NodeJS.ProcessEnv);
-  /** Extra Node arguments placed after `--import tsx`, such as another `--import`. */
+  /** Extra Node arguments placed after `--import tsx` and the address-reporting preload, such as another `--import`. */
   nodeArgs?: string[];
   /** Per attempt; tsx startup under emulation or on a loaded host takes seconds. */
   startupTimeoutMs?: number;
@@ -105,9 +107,11 @@ export async function startHttpServer(options: StartHttpServerOptions): Promise<
 }
 
 function launch(env: NodeJS.ProcessEnv, requested: number, nodeArgs: string[]): Launched {
-  const child = spawn(process.execPath, ['--import', 'tsx', ...nodeArgs, SERVER_ENTRY], {
+  const child = spawn(process.execPath, ['--import', 'tsx', '--import', REPORT_ADDRESS, ...nodeArgs, SERVER_ENTRY], {
     cwd: REPO_ROOT,
-    stdio: ['ignore', 'ignore', 'pipe'],
+    // The IPC channel carries the bound address. It stays open until the child exits:
+    // disconnecting it from this side stops 'close' from ever being emitted.
+    stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
     env: { ...env, MCP_TRANSPORT: 'http', MCP_HTTP_HOST: HOST, MCP_HTTP_PORT: String(requested) }
   });
   let stderr = '';
@@ -129,25 +133,26 @@ function launch(env: NodeJS.ProcessEnv, requested: number, nodeArgs: string[]): 
 
 /** Resolves with the port the child reports, or with why it never listened. */
 async function listening({ child, logs }: Launched, requested: number, timeoutMs: number): Promise<number | string> {
-  const tail = () => logs().trim().split(/\r?\n/).slice(-5).join(' | ');
+  const tail = () => logs().trim().split(/\r?\n/).slice(-5).join(' | ') || 'no output';
   const reported = await new Promise<number | string>(resolve => {
     const finish = (value: number | string) => {
       clearTimeout(timer);
-      child.stderr!.off('data', check);
+      child.off('message', onMessage);
       child.off('close', onClose);
       child.off('error', onError);
       resolve(value);
     };
-    const check = () => {
-      const match = LISTENING.exec(logs());
-      if (match) finish(Number(match[1]));
+    // Only a server on the test host counts; the HTTP listener is the only one the
+    // server starts, but nothing else in the child is taken for it.
+    const onMessage = (message: unknown) => {
+      const { type, host, port } = (message ?? {}) as { type?: unknown; host?: unknown; port?: unknown };
+      if (type === LISTENING_MESSAGE && host === HOST && Number.isInteger(port)) finish(port as number);
     };
     const onClose = (code: number | null, signal: string | null) =>
       finish(`exited (${signal ?? code}) before listening: ${tail()}`);
     const onError = (error: Error) => finish(`could not be started: ${error.message}`);
-    const timer = setTimeout(() => finish(`no listening line within ${timeoutMs} ms: ${tail()}`), timeoutMs);
-    // Registered after the logging listener, so logs() already holds each new chunk.
-    child.stderr!.on('data', check);
+    const timer = setTimeout(() => finish(`reported no listening port within ${timeoutMs} ms; its last output: ${tail()}`), timeoutMs);
+    child.on('message', onMessage);
     child.once('close', onClose);
     child.once('error', onError);
   });

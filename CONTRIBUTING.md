@@ -70,7 +70,7 @@ Run the checks above before submitting code, plus targeted manual testing when b
 
 The suite must stay safe to run more than once at a time on one host, such as parallel worktrees or CI jobs sharing a runner:
 
-- Never bind a fixed port. Mock services listen on port `0` and read back the assigned port. Start the server as an HTTP process with `startHttpServer()` from `src/test-support/http-server.ts`: with a plain environment the server binds port `0` and reports the port it got; when it must know its own URL at startup (`MCP_SERVER_URL`, `MCP_UPLOAD_BASE_URL`), pass a function and the helper reserves a free port, retrying on another one if a different process takes it first. Readiness comes from the server's own startup line, not from polling a port that another run might own.
+- Never bind a fixed port. Mock services listen on port `0` and read back the assigned port. Start the server as an HTTP process with `startHttpServer()` from `src/test-support/http-server.ts`: with a plain environment the server binds port `0` and reports the port it got; when it must know its own URL at startup (`MCP_SERVER_URL`, `MCP_UPLOAD_BASE_URL`), pass a function and the helper reserves a free port, retrying on another one if a different process takes it first. Readiness comes from the server process itself: a test-only preload reports the address its HTTP server bound, so it does not depend on the wording of the startup line or on polling a port that another run might own.
 - Wait for background work, such as staged-file cleanup or sweeps, with `waitFor()` and its generous deadline rather than a fixed sleep or retry count; a loaded host can delay timers and disk operations by seconds.
 
 For a focused test during development:
