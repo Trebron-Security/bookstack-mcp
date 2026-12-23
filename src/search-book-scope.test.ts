@@ -214,13 +214,13 @@ test('book filters that cannot be applied are refused before BookStack is called
     assert.equal(requests.length, 0);
 
     // A term with spaces inside the braces still names the book.
-    assert.deepEqual(resolveBookScope('{ book_id : 12 } vpn'), { query: 'vpn', bookId: 12 });
+    assert.deepEqual(resolveBookScope('{ book_id : 12 } vpn'), { query: 'vpn', bookId: 12, typeTerm: false });
     // An escaped quote does not end a phrase. As in BookStack's own parsing, a backslash
     // before a line break leaves the phrase unclosed, so a term after it is a filter.
-    assert.deepEqual(resolveBookScope('"a \\" {book_id:5}" {book_id:6}'), { query: '"a \\" {book_id:5}"', bookId: 6 });
-    assert.deepEqual(resolveBookScope('"a\\\n{book_id:5}"'), { query: '"a\\ "', bookId: 5 });
+    assert.deepEqual(resolveBookScope('"a \\" {book_id:5}" {book_id:6}'), { query: '"a \\" {book_id:5}"', bookId: 6, typeTerm: false });
+    assert.deepEqual(resolveBookScope('"a\\\n{book_id:5}"'), { query: '"a\\ "', bookId: 5, typeTerm: false });
     // Text that is not a complete filter term is left alone.
-    assert.deepEqual(resolveBookScope('vpn {book_id:5'), { query: 'vpn {book_id:5', bookId: undefined });
+    assert.deepEqual(resolveBookScope('vpn {book_id:5'), { query: 'vpn {book_id:5', bookId: undefined, typeTerm: false });
   } finally {
     await close(server);
   }
@@ -251,23 +251,43 @@ test('with a book filter, a {type:...} term naming only books or shelves is refu
     assert.equal(requests[0].get('query'), 'vpn {type:page}');
     assert.equal(out.search_query, 'vpn {type:page}');
     assert.deepEqual(out.book_filter, { book_id: 5, scanned: 10 });
-    assert.deepEqual(resolveBookScope('{type:bookshelf|chapter|book|page} {book_id:5}  vpn'), { query: '{type:chapter|page} vpn', bookId: 5 });
+    assert.deepEqual(resolveBookScope('{type:bookshelf|chapter|book|page} {book_id:5}  vpn'), { query: '{type:chapter|page} vpn', bookId: 5, typeTerm: true });
     // With no book term to take out, the rest of the query is kept as written.
-    assert.deepEqual(resolveBookScope('vpn  -{type:book|chapter}', 5), { query: 'vpn  -{type:chapter}', bookId: 5 });
+    assert.deepEqual(resolveBookScope('vpn  -{type:book|chapter}', 5), { query: 'vpn  -{type:chapter}', bookId: 5, typeTerm: true });
     assert.deepEqual(refused, []);
 
     // Left alone: terms BookStack does not apply as types, a term without a book filter,
     // and a term that names no book or shelf.
-    for (const query of [
-      '"{type:book}" [{type:book}] vpn',
-      '{Type:book} { type:book} {type :book} vpn',
-      '{type:book} {type:page} vpn',
-      '{type:page|chapter} vpn',
-      '{type:} {type:pages} vpn',
-    ]) {
-      assert.deepEqual(resolveBookScope(query, 5), { query, bookId: 5 });
+    for (const [query, typeTerm] of [
+      ['"{type:book}" [{type:book}] vpn', false],
+      ['{Type:book} { type:book} {type :book} vpn', false],
+      ['{type:book} {type:page} vpn', true],
+      ['{type:page|chapter} vpn', true],
+      ['{type:} {type:pages} vpn', true],
+    ] as const) {
+      assert.deepEqual(resolveBookScope(query, 5), { query, bookId: 5, typeTerm });
     }
-    assert.deepEqual(resolveBookScope('vpn {type:book|page}'), { query: 'vpn {type:book|page}', bookId: undefined });
+    assert.deepEqual(resolveBookScope('vpn {type:book|page}'), { query: 'vpn {type:book|page}', bookId: undefined, typeTerm: true });
+  } finally {
+    await close(server);
+  }
+});
+
+test('with a book filter, search_content keeps to pages and chapters unless BookStack applies a {type:...} term in the query', async () => {
+  const { server, client, requests, refused } = await mockSearch(ranked(10, () => 5));
+  try {
+    // BookStack reads none of these as a type term, so it would search books and shelves too.
+    for (const query of ['vpn {Type:page}', 'vpn { type:page}', 'vpn "a {type:book}"', 'vpn [{type:x}]']) {
+      requests.length = 0;
+      await client.searchContent(query, { bookId: 5, count: 1 });
+      assert.equal(requests[0].get('query'), `{type:page|chapter} ${query}`, query);
+      assert.equal(resolveBookScope(query, 5).typeTerm, false, query);
+    }
+    // A term BookStack applies chooses the types itself.
+    requests.length = 0;
+    await client.searchContent('vpn {type:page}', { bookId: 5, count: 1 });
+    assert.equal(requests[0].get('query'), 'vpn {type:page}');
+    assert.deepEqual(refused, []);
   } finally {
     await close(server);
   }
@@ -449,8 +469,8 @@ test('reading book terms out of a query takes time in step with its length', () 
     assert.ok(elapsed < 1000, `${JSON.stringify(query.slice(0, 12))}... took ${Math.round(elapsed)} ms`);
     return result;
   };
-  for (const query of unchanged) assert.deepEqual(timed(query), { query, bookId: undefined });
-  for (const [query, rest] of scoped) assert.deepEqual(timed(query), { query: rest, bookId: 5 });
+  for (const query of unchanged) assert.deepEqual(timed(query), { query, bookId: undefined, typeTerm: false });
+  for (const [query, rest] of scoped) assert.deepEqual(timed(query), { query: rest, bookId: 5, typeTerm: false });
 });
 
 test('search tools take book_id, validate paging and report the book filter over MCP', async () => {

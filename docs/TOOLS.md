@@ -105,7 +105,8 @@ BookStack's search API has no book filter: it ignores a `{book_id:...}` term and
 - `offset` counts results within the book.
 - A `book_id` and a `{book_id:...}` term naming different books, an excluded book (`-{book_id:12}`), and `type` `book` or `bookshelf` with a book filter are refused with an error.
 - Books and shelves are never in a book. With a book filter, a `{type:...}` term in the query that names only books or shelves, such as `{type:book}`, is refused too. One that also names pages or chapters is narrowed to them: `{type:page|book}` is sent as `{type:page}`, and `search_query` shows that. BookStack uses only the last `{type:...}` term and reads `-{type:book}` as `{type:book}`, so the server checks that last term, with or without the `-`.
-- A `{book_id:...}` inside a quoted phrase or a `[tag]` is part of that phrase or tag, and is left alone.
+- A `{book_id:...}` or `{type:...}` inside a quoted phrase or a `[tag]` is part of that phrase or tag, and is left alone.
+- With a book filter and no `type`, `search_content` searches only pages and chapters, unless the query has a `{type:...}` term that BookStack applies. BookStack ignores one inside a phrase or tag, and one written another way, such as `{Type:page}` or `{ type:page}`.
 
 BookStack returns at most 100 search results per request and pages them with a page number. The server translates `count` and `offset` into those pages. When `offset` is a multiple of `count` and `count` is 100 or less, that is one request. Other windows, up to 500 results, take one request per 100 results they span. Queries are limited to 2,000 characters.
 
