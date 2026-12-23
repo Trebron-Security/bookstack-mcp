@@ -676,7 +676,7 @@ function findSingleOccurrence(haystack: string, needle: string): number {
     if (haystack.includes('\r\n') && needle.includes('\n') && !needle.includes('\r\n')) {
       hint = ' The stored source uses CRLF line endings; old_text must match them exactly.';
     }
-    throw new PublicError(`old_text was not found in the page source. Nothing was saved. Matching is exact and case-sensitive against the stored source (get_page format "markdown" for Markdown pages, "raw" for HTML pages).${hint}`);
+    throw new PublicError(`old_text was not found in the page source. Nothing was saved. Matching is exact and case-sensitive against the stored source (get_page format "markdown" for pages with stored Markdown, "raw" for pages stored as HTML, whatever their editor).${hint}`);
   }
   let count = 1;
   for (let at = haystack.indexOf(needle, first + 1); at !== -1; at = haystack.indexOf(needle, at + 1)) count++;
