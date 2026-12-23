@@ -14,6 +14,7 @@ const script = join(repoRoot, 'scripts', 'smoke-live.mjs');
 const skip = existsSync(script) ? false : 'scripts/ is not part of this build';
 
 const BOOK_ID = 7;
+const CHAPTER_ID = 21;
 const SECRET = 'example-smoke-token-secret';
 const PRIVATE_BODY = 'Existing page body that must never be printed';
 
@@ -63,6 +64,9 @@ function mockBookStack(options: MockOptions = {}) {
     return raw ? JSON.parse(raw) : {};
   };
 
+  // A page in another book that search returns too, as BookStack's search covers the whole wiki.
+  const OTHER_BOOK_PAGE = { type: 'page', id: 99, book_id: BOOK_ID + 1, chapter_id: 0, name: 'Existing page elsewhere', slug: 'elsewhere' };
+
   const server: Server = createServer(async (req, res) => {
     const url = new URL(req.url!, 'http://mock');
     const path = url.pathname;
@@ -81,10 +85,25 @@ function mockBookStack(options: MockOptions = {}) {
     if (method === 'GET' && bookMatch) {
       if (Number(bookMatch[1]) !== BOOK_ID) return json(404, { error: { message: 'Not found' } });
       if (options.bookStatus) return json(options.bookStatus, { error: { message: 'Refused' } });
-      return json(200, { id: BOOK_ID, slug: 'smoke-sandbox', name: 'Smoke Sandbox', description: '', contents: [] });
+      // Like BookStack: chapters with their pages, then the pages outside any chapter.
+      const contents = [
+        { id: CHAPTER_ID, book_id: BOOK_ID, name: 'Existing chapter', slug: 'existing-chapter', type: 'chapter', pages: [] },
+        ...[...pages.values()].filter(page => page.book_id === BOOK_ID && !page.chapter_id)
+          .map(page => ({ id: page.id, book_id: page.book_id, chapter_id: 0, name: page.name, slug: page.slug, type: 'page' }))
+      ];
+      return json(200, { id: BOOK_ID, slug: 'smoke-sandbox', name: 'Smoke Sandbox', description: '', contents });
+    }
+    if (method === 'GET' && path === `/api/chapters/${CHAPTER_ID}`) {
+      return json(200, { id: CHAPTER_ID, book_id: BOOK_ID, name: 'Existing chapter', slug: 'existing-chapter', pages: [] });
     }
     if (method === 'GET' && path === '/api/search') {
-      searches.push(url.searchParams.get('query') ?? '');
+      const query = url.searchParams.get('query') ?? '';
+      searches.push(query);
+      if (query.includes('{type:page}')) {
+        const data = [...pages.values()].map(page => ({ type: 'page', id: page.id, book_id: page.book_id,
+          chapter_id: page.chapter_id, name: page.name, slug: page.slug }));
+        return json(200, { data: [...data, OTHER_BOOK_PAGE], total: data.length + 1 });
+      }
       return json(200, { data: [{ type: 'book', id: BOOK_ID, name: 'Smoke Sandbox', slug: 'smoke-sandbox' }], total: 1 });
     }
 
@@ -220,13 +239,23 @@ test('read checks pass without writing, printing neither tokens nor page bodies'
       SMOKE_BOOK_ID: String(BOOK_ID)
     });
     assert.equal(run.code, 0, run.stdout + run.stderr);
-    for (const check of ['tools/list', 'get_book', 'get_pages', 'search_content', 'get_page raw', 'get_page html', 'get_page markdown', 'get_page text']) {
+    for (const check of ['tools/list', 'get_book', 'get_pages', 'search_content', 'get_page raw', 'get_page html',
+      'get_page markdown', 'get_page text', 'get_book contents', 'get_chapter', 'get_attachments', 'search_pages book']) {
       assert.equal(rowStatus(run.stdout, check), 'PASS', `${check}\n${run.stdout}`);
     }
+    assert.match(run.stdout, /get_book contents +1 chapter, 1 page\b/);
+    assert.match(run.stdout, new RegExp(`get_chapter +chapter ${CHAPTER_ID}: 0 pages`));
+    assert.match(run.stdout, /get_attachments +1 attachment on page 11\b/);
+    // Search covers the whole wiki; the page in another book must not come back.
+    assert.match(run.stdout, /search_pages book +1 result in the book for a page's name/);
+    // Run only when this server's get_book has the option.
+    assert.ok(['PASS', 'SKIP'].includes(rowStatus(run.stdout, 'get_book no contents')!), run.stdout);
     assert.equal(rowStatus(run.stdout, 'write checks'), 'SKIP');
     assert.match(run.stdout, /write tools not listed/);
+    assert.match(run.stdout, /0 failed/);
     assert.deepEqual(mock.writes, []);
-    assert.deepEqual(mock.searches, ['{type:book} Smoke Sandbox']);
+    assert.equal(mock.searches[0], '{type:book} Smoke Sandbox');
+    assert.ok(mock.searches.slice(1).some(query => query.includes('{type:page}') && query.includes('Existing page')), mock.searches.join('\n'));
     const output = run.stdout + run.stderr;
     assert.ok(!output.includes(SECRET), 'token secret printed');
     assert.ok(!output.includes(PRIVATE_BODY), 'page body printed');
@@ -258,7 +287,10 @@ test('write checks create, verify and delete only their own content', { skip }, 
   try {
     const run = await writeRun(base);
     assert.equal(run.code, 0, run.stdout + run.stderr);
-    assert.doesNotMatch(run.stdout, /^(FAIL|SKIP) /m, run.stdout);
+    assert.doesNotMatch(run.stdout, /^FAIL /m, run.stdout);
+    // Only get_book's contents option is skipped, where this server lacks it.
+    const skipped = run.stdout.split(/\r?\n/).filter(line => line.startsWith('SKIP ')).map(line => line.slice(7, 29).trim());
+    assert.ok(skipped.every(check => check === 'get_book no contents'), run.stdout);
     for (const check of ['create_page', 'read back raw', 'read back html', 'read back markdown', 'read back text',
       'replace_in_page', 'update_page tags', 'create_attachment', 'create_comment',
       'delete_comment', 'delete_attachment', 'delete_page']) {

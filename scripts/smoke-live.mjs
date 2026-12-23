@@ -2,7 +2,9 @@
 // Live smoke test of this checkout against a real, disposable BookStack.
 //
 // Starts src/index.ts with tsx over stdio using the caller's environment, connects
-// with the MCP SDK client, lists the tools and reads one sandbox book (SMOKE_BOOK_ID).
+// with the MCP SDK client, lists the tools and reads one sandbox book (SMOKE_BOOK_ID):
+// the book, a chapter, a page in every format, the page's attachments and a search
+// within the book.
 // With SMOKE_WRITE=1 it also creates a page in that book, reads it back in every
 // format, edits it, replaces its tags, adds a link attachment and a comment, then
 // deletes everything it created (the page goes to the recycle bin). An ID returned
@@ -47,7 +49,8 @@ const USAGE = `Usage, from the repository root after npm ci:
 Required: BOOKSTACK_BASE_URL, BOOKSTACK_TOKEN_ID and BOOKSTACK_TOKEN_SECRET, as for the
 server, and SMOKE_BOOK_ID, the ID of a book on a disposable or sandbox wiki.
 Optional: SMOKE_WRITE=1 (needs BOOKSTACK_ENABLE_WRITE=true) creates, edits and deletes a
-test page in that book. SMOKE_SEARCH_QUERY searches for that instead of the book's name.
+test page in that book. SMOKE_SEARCH_QUERY searches for that instead of the book's and
+page's names.
 Details: CONTRIBUTING.md, "Live smoke test".`;
 
 const secrets = [process.env.BOOKSTACK_TOKEN_ID, process.env.BOOKSTACK_TOKEN_SECRET]
@@ -207,6 +210,9 @@ async function main() {
   }
 
   const listed = new Set();
+  const schemas = new Map();
+  /** Whether the server's schema for `tool` has the argument `name`. */
+  const takes = (tool, name) => Boolean(schemas.get(tool)?.properties?.[name]);
   const call = async (name, args) => {
     if (!listed.has(name)) throw new Error(`${name} is not listed by the server`);
     const result = await client.callTool({ name, arguments: args });
@@ -226,7 +232,9 @@ async function main() {
   // Returning early from here skips the remaining checks, never the summary.
   const runChecks = async () => {
     await check('tools/list', async () => {
-      const tools = (await client.listTools()).tools.map(tool => tool.name);
+      const listing = (await client.listTools()).tools;
+      for (const tool of listing) schemas.set(tool.name, tool.inputSchema);
+      const tools = listing.map(tool => tool.name);
       for (const name of tools) listed.add(name);
       const missingRead = READ_TOOLS.filter(name => !listed.has(name));
       ensure(missingRead.length === 0, `read tools missing: ${missingRead.join(', ')}`);
@@ -304,6 +312,68 @@ async function main() {
 
     if (firstPage) await readFormats('get_page', firstPage.id, null);
     else record('SKIP', 'get_page', 'the sandbox book has no pages to read');
+
+    // More read paths, each scoped to the sandbox book.
+    let chapter = null;
+    await check('get_book contents', async () => {
+      const contents = book.contents;
+      ensure(Array.isArray(contents), 'get_book returned no contents list');
+      const chapters = contents.filter(item => item?.type === 'chapter');
+      const nested = chapters.flatMap(item => (Array.isArray(item.pages) ? item.pages : []));
+      const stray = [...contents, ...nested].filter(item => item?.book_id !== undefined && item.book_id !== bookId);
+      ensure(stray.length === 0, `${stray.length} items in the contents belong to other books`);
+      chapter = chapters[0] ?? null;
+      const pages = contents.filter(item => item?.type === 'page').length + nested.length;
+      return `${chapters.length} chapter${chapters.length === 1 ? '' : 's'}, ${pages} page${pages === 1 ? '' : 's'}`;
+    });
+
+    await check('get_book no contents', async () => {
+      if (!takes('get_book', 'include_contents')) return new Skip("this server's get_book has no include_contents option");
+      const result = await call('get_book', { id: bookId, include_contents: false });
+      ensure(result?.id === bookId, `returned book ${result?.id}, expected ${bookId}`);
+      ensure(!('contents' in result), 'the response still has contents');
+      ensure(result.name === book.name, 'its name differs from the one get_book returned with contents');
+      return `book ${bookId} without its contents`;
+    });
+
+    await check('get_chapter', async () => {
+      if (!chapter) return new Skip('the sandbox book has no chapters to read');
+      const result = await call('get_chapter', { id: chapter.id });
+      ensure(result?.id === chapter.id, `returned chapter ${result?.id}, expected ${chapter.id}`);
+      ensure(result.book_id === bookId, `chapter ${chapter.id} is in book ${result.book_id}`);
+      const pages = Array.isArray(result.pages) ? result.pages : [];
+      const stray = pages.filter(page => page?.chapter_id !== undefined && page.chapter_id !== chapter.id);
+      ensure(stray.length === 0, `${stray.length} of its pages belong to other chapters`);
+      return `chapter ${chapter.id}: ${pages.length} page${pages.length === 1 ? '' : 's'}`;
+    });
+
+    await check('get_attachments', async () => {
+      if (!firstPage) return new Skip('the sandbox book has no pages');
+      const result = await call('get_attachments', { filter: { uploaded_to: firstPage.id }, count: 50 });
+      ensure(Array.isArray(result?.data), 'the response has no data list');
+      const stray = result.data.filter(item => item?.uploaded_to !== firstPage.id);
+      ensure(stray.length === 0, `${stray.length} listed attachments belong to other pages`);
+      const n = result.data.length;
+      return `${n} attachment${n === 1 ? '' : 's'} on page ${firstPage.id}`;
+    });
+
+    await check('search_pages book', async () => {
+      const own = config.searchQuery;
+      const query = own || searchTerms(firstPage?.name);
+      if (!query) {
+        return new Skip(firstPage ? "the page's name has no searchable words; set SMOKE_SEARCH_QUERY" : 'the sandbox book has no pages');
+      }
+      const result = await call('search_pages', { query, book_id: bookId, count: 20 });
+      ensure(Array.isArray(result?.results), 'the response has no results list');
+      const stray = result.results.filter(item => item?.type !== 'page' || item.book_id !== bookId);
+      ensure(stray.length === 0, `${stray.length} results are not pages in book ${bookId}`);
+      if (!own) {
+        ensure(result.results.some(item => item.id === firstPage.id),
+          `page ${firstPage.id} is not in the first 20 results for its name in the book; set SMOKE_SEARCH_QUERY to search for something else`);
+      }
+      const n = result.results.length;
+      return `${n} result${n === 1 ? '' : 's'} in the book for ${own ? 'SMOKE_SEARCH_QUERY' : "a page's name"}`;
+    });
 
     if (!config.write) {
       record('SKIP', 'write checks', 'set SMOKE_WRITE=1, with BOOKSTACK_ENABLE_WRITE=true, to run them');

@@ -63,12 +63,14 @@ In PowerShell, set the variable first: `$env:SMOKE_BOOK_ID = '12'; node --env-fi
 | `BOOKSTACK_BASE_URL`, `BOOKSTACK_TOKEN_ID`, `BOOKSTACK_TOKEN_SECRET` | Required, as for the server |
 | `SMOKE_BOOK_ID` | Required: the sandbox book. If the token cannot read it, nothing else runs |
 | `SMOKE_WRITE` | `1` adds the write checks. Needs `BOOKSTACK_ENABLE_WRITE=true` |
-| `SMOKE_SEARCH_QUERY` | Search for this instead of the book's name |
+| `SMOKE_SEARCH_QUERY` | Search for this instead of the book's name and the first page's name |
 | `BOOKSTACK_ENABLE_WRITE` | As for the server. `tools/list` must show the write tools exactly when it is `true` |
 
 The server always runs in stdio token mode: the script sets `MCP_TRANSPORT=stdio` and `MCP_OAUTH_ENABLE=false` and drops the account-mapping file variables. To check that a deployment's writer role has what the write checks need, give a separate API user on the disposable wiki the same role permissions and pass its token pair as `BOOKSTACK_TOKEN_ID` and `BOOKSTACK_TOKEN_SECRET`. Don't copy a production deployment's tokens, such as the `BOOKSTACK_WRITE_TOKEN_ID` pair, into a local `.env`.
 
 **Read checks:** `tools/list` (every read tool on this branch; write tools only when enabled), `get_book` on the sandbox book, `get_pages` filtered to it, `search_content` for the book's name, and `get_page` in each format on the first page in the book, if it has one. Markdown of an HTML page comes from BookStack's export, so the API role needs **Export Content**.
+
+The read checks also look at the book's `contents` from `get_book`, and call `get_book` with `include_contents: false` when the server has that option. They read the book's first chapter with `get_chapter`, list the first page's attachments with `get_attachments`, and run `search_pages` with the book's ID for the first page's name. Every item returned must belong to the sandbox book, and the search for the page's name must find it.
 
 **Write checks** (`SMOKE_WRITE=1`): create an HTML page in the sandbox book tagged `mcp-smoke=<run id>`, read it back in every format and check each is non-empty and holds the saved text, edit it with `replace_in_page`, replace its tags with `update_page` and check the content survived, add a link attachment, and add a comment when the server lists comment tools. Comments are skipped only when `get_comments` answers HTTP 404, as BookStack before v25.11 does; if comments can be listed, a failed `create_comment` fails the run. The script then deletes the comment, the attachment and the page, which goes to the recycle bin, and lists anything it could not delete. If a run is interrupted, search the book for `[mcp-smoke]` to find what it left.
 
