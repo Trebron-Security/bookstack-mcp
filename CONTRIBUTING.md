@@ -17,6 +17,12 @@ python3 -m unittest discover -s scripts -p 'test_report_hol.py'
 node scripts/check-plugin.mjs
 ```
 
+In Windows `cmd.exe`, the single quotes in the HOL test command become part of the file pattern, so no tests run, and `python3` may not exist. Use double quotes and the `py` launcher, or `python`:
+
+```bat
+py -3 -m unittest discover -s scripts -p "test_report_hol.py"
+```
+
 `npm ci` uses the lockfile and runs the `prepare` build. The explicit build is still useful after editing source. Use `npm install` when deliberately changing dependencies and commit the lockfile with that change. Run `npm audit` when evaluating dependency security; do not apply `npm audit fix --force` without reviewing its compatibility impact.
 
 ### Run against a test wiki
