@@ -241,7 +241,7 @@ For several changes to one page, pass `edits` instead of `old_text` and `new_tex
 
 **HTML pages and `id` attributes.** When BookStack saves HTML, it adds `id="bkmrk-..."` to new paragraphs, headings and other blocks. Text you've just inserted with an opening tag such as `<p>` won't match the same way on the next call. Match on text inside an element (`Restart the service.`) rather than on its tags, or read the page with `format: "raw"` before the next edit. Markdown pages aren't affected.
 
-BookStack's API has no conditional update. The server reads the page again just before saving and refuses if `revision_count` or `updated_at` changed. Writes to the same page from this server (`replace_in_page`, `update_page`, `update_tags`, `restore_revision` and `delete_page`) run one at a time. A later full-content `update_page` can still replace an earlier edit; callers must avoid submitting stale page snapshots.
+BookStack's API has no conditional update. The server reads the page again just before saving and refuses if `revision_count` or `updated_at` changed. Writes to the same page from this server (`replace_in_page`, `update_page`, `update_tags`, `restore_revision` and `delete_page`) run one at a time. Sessions on this server that use different BookStack accounts wait for each other too, because an edit can be lost whichever account saves over it. A later full-content `update_page` can still replace an earlier edit; callers must avoid submitting stale page snapshots.
 
 The save is never resent as it was. If BookStack answers it with HTTP 429, nothing was saved, so the server waits for the `Retry-After` delay, reads the page again and recomputes the edit, up to three attempts in all; a save another client made during the wait is kept. A save that fails any other way (a timeout or a server error) may or may not have been applied, so it is reported rather than retried.
 
@@ -269,7 +269,7 @@ To replace the whole list instead, read the existing tags (for a book, `get_book
 {"id": 42, "tags": [{"name": "Environment", "value": "Production"}, {"name": "Reviewed", "value": ""}]}
 ```
 
-Omitting `tags` preserves them; `tags: []` removes all. An empty `value` makes a name-only tag. Page tag-only updates need no `html` or `markdown` and preserve editor source on BookStack v21.08 or later (see above). Book, chapter, page, and shelf create/update tools support tags; retain every tag you intend to keep when supplying a replacement.
+Omitting `tags` preserves them; `tags: []` removes all. An empty `value` makes a name-only tag. Here and in the create tools, each tag name and value may be at most 191 characters after trimming; a longer one is refused before anything is saved, as BookStack would cut it short. Page tag-only updates need no `html` or `markdown` and preserve editor source on BookStack v21.08 or later (see above). Book, chapter, page, and shelf create/update tools support tags; retain every tag you intend to keep when supplying a replacement.
 
 ### Create, move, or reorder
 
