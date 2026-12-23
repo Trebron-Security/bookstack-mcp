@@ -98,4 +98,14 @@ test('a cut next to an ellipsis already in the text is not marked twice', () => 
   assert.equal(htmlSnippetToText(skipped.replace('...', '\u2026'), 40), '\u2026then connect with the VPN client');
   // Other punctuation at a cut is still followed by the mark.
   assert.equal(htmlSnippetToText('alpha beta gamma. delta epsilon', 20), 'alpha beta gamma....');
+  // With no space near, a cut that would fall inside "..." moves out of it instead.
+  for (const maxChars of [17, 18, 19]) {
+    assert.equal(htmlSnippetToText('alpha beta gamma... delta epsilon', maxChars), 'alpha beta gamma...');
+  }
+  const unspaced = `${'a'.repeat(46)}...${'b'.repeat(20)}<strong>VPN</strong>${'c'.repeat(46)}`;
+  for (let maxChars = 50; maxChars <= 70; maxChars++) {
+    const out = htmlSnippetToText(unspaced, maxChars);
+    assert.doesNotMatch(out, /\.{4}/, `cut to ${maxChars}: ${out}`);
+    assert.match(out, /^\.\.\.[ab]/);
+  }
 });
