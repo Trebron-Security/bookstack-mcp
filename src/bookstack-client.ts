@@ -519,12 +519,33 @@ const MAX_TAG_CHANGES = 100;
 export const MAX_TAG_LENGTH = 191;
 
 /**
+ * What BookStack trims from both ends of a tag name or value before it stores it.
+ * Every request string first goes through Laravel's TrimStrings middleware, whose
+ * Str::trim removes white space as PCRE's \s reads it with /u (\p{Z}, \h and \v),
+ * NUL, and Laravel's list of invisible characters such as U+200B and U+FEFF. TagRepo
+ * then applies PHP's trim(), whose characters are all in this set. JavaScript's
+ * trim() removes fewer: it keeps U+200B, NUL and U+0085, for example. The trailing
+ * pattern starts only at the first character of a run, as Laravel's does, so the
+ * time taken stays in step with the length.
+ */
+const BOOKSTACK_TRIMMED = '[\\p{Z}\\t\\n\\v\\f\\r\\0\\u0085\\u00AD\\u034F\\u061C\\u115F\\u1160\\u17B4\\u17B5' +
+  '\\u180E\\u200B-\\u200F\\u2060-\\u2065\\u206A-\\u206F\\u2800\\u3164\\uFEFF\\uFFA0\\u{1D159}' +
+  '\\u{1D173}-\\u{1D17A}\\u{E0020}]';
+const BOOKSTACK_TRIM = new RegExp(
+  `^${BOOKSTACK_TRIMMED}+|${BOOKSTACK_TRIMMED}(?<!${BOOKSTACK_TRIMMED}{2})${BOOKSTACK_TRIMMED}*$`, 'gu');
+
+/** A tag name or value as BookStack will store it, apart from the length limit. */
+function trimAsBookStack(text: string): string {
+  return text.replace(BOOKSTACK_TRIM, '');
+}
+
+/**
  * Refuses a tag name or value that is longer than MAX_TAG_LENGTH after trimming,
  * as BookStack trims before it stores. field names it in the error, such as
  * add[0].value or tags[2].name.
  */
 function checkTagLength(text: string, field: string): void {
-  if ([...text.trim()].length > MAX_TAG_LENGTH) {
+  if ([...trimAsBookStack(text)].length > MAX_TAG_LENGTH) {
     throw new PublicError(
       `${field} is longer than ${MAX_TAG_LENGTH} characters, the most BookStack stores; it would be saved cut short.`
     );
@@ -558,8 +579,8 @@ interface NormalizedTagChanges {
 }
 
 /**
- * Trims names and values as BookStack's TagRepo does when it saves them, so a
- * comparison with stored tags sees what BookStack would store. Refuses an empty
+ * Trims names and values as BookStack does when it saves them, so a comparison
+ * with stored tags sees what BookStack would store. Refuses an empty
  * request and blank names, which BookStack would silently drop, and additions
  * longer than MAX_TAG_LENGTH, which it would silently cut short. Removals are not
  * length-checked: they are only compared with stored tags, never saved.
@@ -577,13 +598,13 @@ function normalizeTagChanges(changes: TagChanges): NormalizedTagChanges {
     throw new PublicError(`add and remove take at most ${MAX_TAG_CHANGES} tags each.`);
   }
   const clean = (tag: { name: string; value?: string }, list: string, i: number) => {
-    if (typeof tag?.name !== 'string' || tag.name.trim() === '') {
+    if (typeof tag?.name !== 'string' || trimAsBookStack(tag.name) === '') {
       throw new PublicError(`${list}[${i}].name must not be blank.`);
     }
     if (tag.value !== undefined && typeof tag.value !== 'string') {
       throw new PublicError(`${list}[${i}].value must be a string.`);
     }
-    return { name: tag.name.trim(), value: tag.value?.trim() };
+    return { name: trimAsBookStack(tag.name), value: tag.value === undefined ? undefined : trimAsBookStack(tag.value) };
   };
   return {
     add: add.map((tag, i) => {
