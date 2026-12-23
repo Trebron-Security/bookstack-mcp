@@ -475,8 +475,10 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
       description: "List content updated in the last N days, newest first.",
       inputSchema: {
         type: z.enum(["all", "page", "book", "chapter"]).default("all"),
-        limit: z.coerce.number().int().min(1).max(RECENT_CHANGES_MAX_LIMIT).default(20),
+        limit: z.coerce.number().int().min(1).max(RECENT_CHANGES_MAX_LIMIT).default(20)
+          .describe(`How many items to return, newest first: a whole number from 1 to ${RECENT_CHANGES_MAX_LIMIT} (default 20)`),
         days: z.coerce.number().int().min(1).max(RECENT_CHANGES_MAX_DAYS).default(30)
+          .describe(`How many days back to look: a whole number from 1 to ${RECENT_CHANGES_MAX_DAYS} (default 30)`)
       }
     },
     async (args) => {
