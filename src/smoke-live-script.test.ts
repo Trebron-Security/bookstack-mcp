@@ -545,7 +545,7 @@ test('SMOKE_TRANSPORT picks the transport; over HTTP the server gets loopback-on
   assert.equal(readOnly.BOOKSTACK_UPLOAD_DIR, undefined);
 });
 
-test('over HTTP a port taken before the server listens is replaced by a new one, three times at most', { skip }, async () => {
+test('over HTTP a port taken before the server listens is replaced by a new one, with three attempts in all', { skip }, async () => {
   const { onFreePort } = helpers;
   const TAKEN = 'another process took its port (EADDRINUSE)';
   /** A server start whose first `taken` ports are taken by the time it listens. */
