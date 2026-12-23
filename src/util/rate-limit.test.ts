@@ -148,15 +148,20 @@ test('caller cancellation interrupts backoff instead of starting another attempt
   assert.equal(attempts, 1);
 });
 
-test('retryOn429: false fails the first 429 at once instead of resending the request', async () => {
+test('retryOn429: false fails the first 429 at once instead of resending the request', mocked, async (t) => {
+  mockClock(t);
   let attempts = 0;
   const adapter = rateLimitedAdapter(async cfg => {
     attempts++;
     throw limited(cfg, '0.5');
   }, new Semaphore(1), 10000);
-  const started = Date.now();
-  await assert.rejects(adapter({ ...config, retryOn429: false }), (error: unknown) =>
-    error instanceof BookStackRateLimitError && error.retryAfterMs === 500);
+  let settled = false;
+  const request = assert.rejects(adapter({ ...config, retryOn429: false }), (error: unknown) =>
+    error instanceof BookStackRateLimitError && error.retryAfterMs === 500).finally(() => { settled = true; });
+  // Mocked time stands still, so a backoff of any length, even 0 ms, would keep the
+  // request pending until tick(). Without one it fails before the event loop's next turn.
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(settled, true, 'no backoff before failing');
+  await request;
   assert.equal(attempts, 1);
-  assert.ok(Date.now() - started < 400, 'no backoff before failing');
 });
