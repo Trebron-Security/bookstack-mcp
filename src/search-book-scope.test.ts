@@ -594,7 +594,7 @@ test('search tools take book_id, validate paging and report the book filter over
     assert.match(conflict.text, /different books/);
 
     const sent = requests.length;
-    for (const args of [{ count: 0 }, { count: 501 }, { count: 1.5 }, { offset: -1 }, { offset: 2.5 }, { book_id: 0 }, { query: 'x'.repeat(2001) }]) {
+    for (const args of [{ count: 0 }, { count: 501 }, { count: 1.5 }, { offset: -1 }, { offset: 2.5 }, { book_id: 0 }, { book_id: 2.5 }, { query: 'x'.repeat(2001) }]) {
       for (const tool of ['search_content', 'search_pages']) {
         const invalid = await call(tool, { query: 'vpn', ...args });
         assert.equal(invalid.isError, true, `${tool} ${JSON.stringify(args).slice(0, 40)}`);
