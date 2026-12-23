@@ -1,23 +1,29 @@
 #!/usr/bin/env node
 // Live smoke test of this checkout against a real, disposable BookStack.
 //
-// Starts src/index.ts with tsx over stdio using the caller's environment, connects
-// with the MCP SDK client, lists the tools and reads one sandbox book (SMOKE_BOOK_ID):
-// the book, a chapter, a page in every format, the page's attachments and a search
-// within the book.
+// Starts src/index.ts with tsx using the caller's environment, over stdio or, with
+// SMOKE_TRANSPORT=http, over HTTP on a loopback port. Connects with the MCP SDK client,
+// lists the tools and reads one sandbox book (SMOKE_BOOK_ID): the book, a chapter,
+// a page in every format, the page's attachments and a search within the book.
 // With SMOKE_WRITE=1 it also creates a page in that book, reads it back in every
-// format, edits it, replaces its tags, adds a link attachment and a comment, then
-// deletes everything it created (the page goes to the recycle bin). An ID returned
-// by the server under test is never trusted on its own: the script edits or deletes
-// only what it has read back as its own (sandbox book, run name, run tag, saved text),
-// so a server that returns the wrong ID cannot make it touch other content.
+// format, edits it, replaces its tags, adds a link attachment, a comment and, over
+// HTTP, a file sent through an upload slot, then deletes everything it created (the
+// page goes to the recycle bin). An ID returned by the server under test is never
+// trusted on its own: the script edits or deletes only what it has read back as its
+// own (sandbox book, run name, run tag, saved text), so a server that returns the
+// wrong ID cannot make it touch other content.
 // Ctrl+C (SIGINT) or SIGTERM stops it after the check in progress and still deletes
 // what the run created; a second one stops it at once and names what may be left.
 // Prints a pass/fail table; exits 1 if any check failed, 2 if the environment is
 // incomplete and 130 (SIGINT) or 143 (SIGTERM) when interrupted. See CONTRIBUTING.md.
 //
 // Output is limited to IDs, counts and short snippets: never tokens or page bodies.
-import { randomBytes } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
+import { realpathSync, rmSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -41,13 +47,22 @@ const WRITE_TOOLS = [
 ];
 // Write checks need these; comments are checked only when create_comment is listed.
 const WRITE_CHECK_TOOLS = ['create_page', 'update_page', 'replace_in_page', 'create_attachment', 'delete_attachment', 'delete_page'];
+// Listed only for HTTP writer sessions with upload slots on; the upload checks need both.
+const UPLOAD_TOOLS = ['create_upload_slot', 'create_file_attachment'];
 // raw first: the other formats are judged against whether the page has stored HTML.
 const FORMATS = ['raw', 'html', 'markdown', 'text'];
 const TAG = 'mcp-smoke';
+// Over HTTP the server listens here, with the default MCP and upload paths.
+const LOOPBACK = '127.0.0.1';
+const UPLOAD_PATH = '/mcp-upload';
+const STARTUP_TIMEOUT_MS = 60_000;
 // Ctrl+C reaches every process in the terminal's process group, the server included.
-// The server ignores it, so it is still running to delete what the run created; the
-// script closes it when done.
+// The stdio server ignores it, so it is still running to delete what the run created;
+// the script closes it when done. The HTTP server runs in a group of its own (on Windows,
+// without a console), so Ctrl+C does not reach it; it exits when the script's end of its
+// stdin closes, however the script stops.
 const STDIO_SERVER_PRELOAD = "data:text/javascript,process.on('SIGINT',()=>{})";
+const HTTP_SERVER_PRELOAD = "data:text/javascript,process.stdin.on('end',()=>process.exit(0)).on('error',()=>process.exit(0)).resume()";
 
 const USAGE = `Usage, from the repository root after npm ci:
   SMOKE_BOOK_ID=<sandbox book id> node --env-file=.env scripts/smoke-live.mjs
@@ -55,8 +70,9 @@ const USAGE = `Usage, from the repository root after npm ci:
 Required: BOOKSTACK_BASE_URL, BOOKSTACK_TOKEN_ID and BOOKSTACK_TOKEN_SECRET, as for the
 server, and SMOKE_BOOK_ID, the ID of a book on a disposable or sandbox wiki.
 Optional: SMOKE_WRITE=1 (needs BOOKSTACK_ENABLE_WRITE=true) creates, edits and deletes a
-test page in that book. SMOKE_SEARCH_QUERY searches for that instead of the book's and
-page's names.
+test page in that book. SMOKE_TRANSPORT=http runs the server over HTTP on a loopback port,
+which adds the upload slot checks to the write checks. SMOKE_SEARCH_QUERY searches for
+that instead of the book's and page's names.
 Details: CONTRIBUTING.md, "Live smoke test".`;
 
 const secrets = [process.env.BOOKSTACK_TOKEN_ID, process.env.BOOKSTACK_TOKEN_SECRET]
@@ -104,18 +120,72 @@ function readConfig(env) {
   if (write && !serverWrite) {
     problems.push('SMOKE_WRITE=1 needs BOOKSTACK_ENABLE_WRITE=true, or the server lists no write tools.');
   }
-  return { problems, origin, bookId, write, serverWrite, searchQuery: env.SMOKE_SEARCH_QUERY?.trim() ?? '' };
+  const transportRaw = (env.SMOKE_TRANSPORT ?? '').trim().toLowerCase();
+  if (!['', 'stdio', 'http'].includes(transportRaw)) {
+    problems.push('SMOKE_TRANSPORT must be stdio (the default) or http.');
+  }
+  const transport = transportRaw === 'http' ? 'http' : 'stdio';
+  return { problems, origin, bookId, write, serverWrite, transport, searchQuery: env.SMOKE_SEARCH_QUERY?.trim() ?? '' };
 }
 
-/** The caller's environment, pinned to stdio with the token pair: OAuth and account mapping need HTTP. */
-function serverEnv(env) {
+/**
+ * The caller's environment for the server under test, with the token pair: OAuth and
+ * account mapping are off. Over HTTP the server listens on `port` on the loopback
+ * address with the default paths and Host check; with an `uploadDir` it also offers
+ * upload slots at its own address, staged in that directory.
+ */
+function serverEnv(env, { transport = 'stdio', port = 0, uploadDir = '' } = {}) {
   const out = {};
   for (const [name, value] of Object.entries(env)) if (typeof value === 'string') out[name] = value;
   out.MCP_TRANSPORT = 'stdio';
   out.MCP_OAUTH_ENABLE = 'false';
   delete out.BOOKSTACK_USER_MAP_FILE;
   delete out.BOOKSTACK_TEAM_MAP_FILE;
+  if (transport !== 'http') return out;
+  out.MCP_TRANSPORT = 'http';
+  out.MCP_HTTP_HOST = LOOPBACK;
+  out.MCP_HTTP_PORT = String(port);
+  for (const name of ['MCP_HTTP_PATH', 'MCP_HTTP_ALLOWED_HOSTS', 'MCP_UPLOAD_BASE_URL', 'MCP_UPLOAD_PATH',
+    'BOOKSTACK_UPLOAD_DIR', 'BOOKSTACK_ALLOW_REQUEST_CREDENTIALS']) {
+    delete out[name];
+  }
+  if (uploadDir) {
+    out.MCP_UPLOAD_BASE_URL = `http://${LOOPBACK}:${port}`;
+    out.BOOKSTACK_UPLOAD_DIR = uploadDir;
+  }
   return out;
+}
+
+/**
+ * Why `url` is not the upload URL of slot `id` on the server under test at `base`, or
+ * '' if it is. The script sends a file only to that exact URL, never to one the
+ * server under test names elsewhere.
+ */
+function uploadUrlProblem(url, base, id) {
+  if (!base) return 'the script did not turn upload slots on for this server';
+  if (typeof id !== 'string' || !/^[A-Za-z0-9_-]+$/.test(id)) return 'upload_id is missing or not URL-safe';
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return 'upload_url is not a URL';
+  }
+  const expected = new URL(`${base}${UPLOAD_PATH}/${id}`);
+  if (parsed.origin !== expected.origin) return `upload_url points to ${parsed.origin}, not the server under test`;
+  if (parsed.href !== expected.href) return `upload_url is not ${UPLOAD_PATH}/<upload_id> on the server under test`;
+  return '';
+}
+
+/** A loopback port that was free a moment ago. */
+async function freePort() {
+  const server = createServer();
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, LOOPBACK, () => resolve());
+  });
+  const { port } = server.address();
+  await new Promise(resolve => server.close(() => resolve()));
+  return port;
 }
 
 /** BookStack search syntax ({filters}, [tags], "exact", -negation) stripped from a name. */
@@ -185,41 +255,48 @@ async function main() {
 
   let Client;
   let StdioClientTransport;
+  let StreamableHTTPClientTransport;
   try {
     ({ Client } = await import('@modelcontextprotocol/sdk/client/index.js'));
     ({ StdioClientTransport } = await import('@modelcontextprotocol/sdk/client/stdio.js'));
+    ({ StreamableHTTPClientTransport } = await import('@modelcontextprotocol/sdk/client/streamableHttp.js'));
   } catch {
     console.error('Cannot load the MCP SDK client. Run npm ci in the repository root first.');
     return 2;
   }
 
   const { bookId } = config;
+  const http = config.transport === 'http';
   const runId = `${Date.now().toString(36)}${randomBytes(3).toString('hex')}`;
   console.log(`BookStack MCP live smoke test, run ${runId}`);
-  console.log(`Server src/index.ts over stdio; BookStack ${config.origin}; sandbox book ${bookId}; ` +
-    `write checks ${config.write ? 'on' : 'off'}.\n`);
+  console.log(`Server src/index.ts over ${http ? 'HTTP on a loopback port' : 'stdio'}; BookStack ${config.origin}; ` +
+    `sandbox book ${bookId}; write checks ${config.write ? 'on' : 'off'}.\n`);
   console.log(`${'RESULT'.padEnd(7)}${'CHECK'.padEnd(22)}DETAIL`);
 
   // Server diagnostics go to stderr. Keep the end of it for a failure report;
   // the server never logs credentials or page content.
   let stderrTail = '';
+  const keepStderr = chunk => { stderrTail = (stderrTail + chunk.toString('utf8')).slice(-8000); };
   const printServerLog = () => {
     const lines = redact(stderrTail).split(/\r?\n/).filter(Boolean).slice(-20);
     if (lines.length) console.log(`\nServer stderr, last ${lines.length} lines:\n${lines.map(line => `  ${line}`).join('\n')}`);
   };
 
   // What this run has confirmed as its own and not yet deleted, by kind.
-  const created = { page: 0, attachment: 0, comment: 0 };
+  const created = { page: 0, attachment: 0, file: 0, comment: 0 };
   const describeCreated = () => [
     created.comment && `comment ${created.comment}`,
+    created.file && `file attachment ${created.file}`,
     created.attachment && `attachment ${created.attachment}`,
     created.page && `page ${created.page} in book ${bookId}`
   ].filter(Boolean);
   let writesStarted = false;
-  let killServer = () => {};
+  let server = { stop: async () => {}, kill: () => {} };
 
   // The first signal lets the check in progress finish, then runs the clean-up; the
   // second stops at once.
+  let wake = () => {};
+  const stopped = new Promise(resolve => { wake = resolve; });
   let exiting = false;
   const onSignal = signal => {
     const again = signal === 'SIGINT' ? 'Press Ctrl+C again' : 'Send it again';
@@ -230,6 +307,7 @@ async function main() {
         : writesStarted ? 'finishing the check in progress, then deleting what this run created'
           : 'stopping after the check in progress';
       console.log(`\n${signal}: ${next}. ${again} to stop at once.`);
+      wake();
       return;
     }
     console.log(`\n${signal} again: stopping at once, before the clean-up is done.`);
@@ -237,28 +315,47 @@ async function main() {
     if (left.length) console.log(`The clean-up did not finish. Check for these and remove them by hand: ${left.join('; ')}.`);
     if (writesStarted) console.log(`Search the sandbox book for [${TAG}=${runId}] to find anything else this run saved.`);
     exiting = true;
-    killServer();
+    server.kill();
     // Exit once what was printed has reached stdout, which may be a pipe.
     process.stdout.write('', () => process.exit(exitCodeFor(stopSignal)));
   };
   process.on('SIGINT', onSignal);
   process.on('SIGTERM', onSignal);
 
-  const transport = new StdioClientTransport({
-    command: process.execPath,
-    args: ['--import', 'tsx', '--import', STDIO_SERVER_PRELOAD, join(root, 'src', 'index.ts')],
-    cwd: root,
-    env: serverEnv(process.env),
-    stderr: 'pipe'
-  });
-  transport.stderr?.on('data', chunk => { stderrTail = (stderrTail + chunk.toString('utf8')).slice(-8000); });
-  killServer = () => {
-    try {
-      if (transport.pid) process.kill(transport.pid);
-    } catch {
-      // Already gone.
+  let transport;
+  let uploadBase = '';
+  if (http) {
+    const started = await startHttpServer(config, keepStderr, stopped);
+    server = started;
+    if (started.error) {
+      await server.stop();
+      if (stopSignal) {
+        console.log(`\nInterrupted by ${stopSignal} before the server was listening; nothing was read or written.`);
+        return exitCodeFor(stopSignal);
+      }
+      record('FAIL', 'connect', `could not start the server over HTTP: ${started.error}`);
+      printServerLog();
+      return 1;
     }
-  };
+    uploadBase = started.uploads ? started.base : '';
+    transport = new StreamableHTTPClientTransport(new URL(`${started.base}/mcp`));
+  } else {
+    transport = new StdioClientTransport({
+      command: process.execPath,
+      args: ['--import', 'tsx', '--import', STDIO_SERVER_PRELOAD, join(root, 'src', 'index.ts')],
+      cwd: root,
+      env: serverEnv(process.env),
+      stderr: 'pipe'
+    });
+    transport.stderr?.on('data', keepStderr);
+    server.kill = () => {
+      try {
+        if (transport.pid) process.kill(transport.pid);
+      } catch {
+        // Already gone.
+      }
+    };
+  }
 
   const client = new Client({ name: 'bookstack-mcp-smoke', version: '1.0.0' });
   try {
@@ -267,6 +364,7 @@ async function main() {
     record('FAIL', 'connect', `could not start or reach the server: ${error instanceof Error ? error.message : error}`);
     printServerLog();
     await client.close().catch(() => {});
+    await server.stop();
     return 1;
   }
 
@@ -306,7 +404,12 @@ async function main() {
       } else {
         ensure(writeListed.length === 0, `write tools listed although writes are off: ${writeListed.join(', ')}`);
       }
-      return `${tools.length} tools; write tools ${writeListed.length ? 'listed' : 'not listed'}`;
+      const uploadListed = UPLOAD_TOOLS.filter(name => listed.has(name));
+      if (!config.serverWrite) {
+        ensure(uploadListed.length === 0, `upload tools listed although writes are off: ${uploadListed.join(', ')}`);
+      }
+      const uploads = uploadListed.length === UPLOAD_TOOLS.length ? '; upload slot tools listed' : '';
+      return `${tools.length} tools; write tools ${writeListed.length ? 'listed' : 'not listed'}${uploads}`;
     });
 
     // Read checks on the sandbox book.
@@ -537,6 +640,62 @@ async function main() {
         return `link attachment ${attachment.id}, listed on the page`;
       });
 
+      // Upload slots: only an HTTP server with slots on lists both tools. The file is
+      // sent only to this server's upload URL for the slot, and attached only to the
+      // confirmed page.
+      if (UPLOAD_TOOLS.some(name => !listed.has(name))) {
+        await check('create_upload_slot', async () => new Skip(http
+          ? 'the server does not list create_upload_slot and create_file_attachment'
+          : 'upload slots need the server over HTTP: set SMOKE_TRANSPORT=http'));
+      } else {
+        const fileName = `mcp-smoke-${runId}.txt`;
+        const bytes = Buffer.from(`MCP smoke test upload ${runId} ${marker}\n`, 'utf8');
+        let uploadId = '';
+        await check('create_upload_slot', async () => {
+          const slot = await call('create_upload_slot', { file_name: fileName });
+          const problem = uploadUrlProblem(slot?.upload_url, uploadBase, slot?.upload_id);
+          ensure(!problem, `${problem}; nothing was sent`);
+          const response = await fetch(slot.upload_url, {
+            method: 'PUT', body: bytes, headers: { 'Content-Type': 'text/plain' }, signal: AbortSignal.timeout(60_000)
+          });
+          const sent = await response.json().catch(() => null);
+          ensure(response.status === 201, `the upload got HTTP ${response.status}${sent?.error ? `: ${sent.error}` : ''}`);
+          ensure(sent?.bytes === bytes.length, `the server received ${sent?.bytes} bytes, not ${bytes.length}`);
+          ensure(sent.sha256 === createHash('sha256').update(bytes).digest('hex'), "the SHA-256 the server reports is not the file's");
+          uploadId = slot.upload_id;
+          return `${bytes.length} bytes sent to the slot; SHA-256 matches`;
+        });
+
+        if (uploadId) {
+          await check('file attachment', async () => {
+            const name = `MCP smoke file ${runId}`;
+            const attachment = await call('create_file_attachment', { uploaded_to: pageId, upload_id: uploadId, name });
+            ensure(Number.isInteger(attachment?.id) && attachment.id > 0, 'the response has no attachment ID');
+            const list = await call('get_attachments', { filter: { uploaded_to: pageId }, count: 50 });
+            ensure(Array.isArray(list?.data), 'get_attachments returned no list');
+            const entry = list.data.find(item => item?.id === attachment.id && item.uploaded_to === pageId);
+            ensure(entry, `get_attachments does not list attachment ${attachment.id} on page ${pageId}`);
+            ensure(entry.name === name, `attachment ${attachment.id} on page ${pageId} does not have the name this run gave it`);
+            created.file = attachment.id;
+            return `file attachment ${attachment.id}, listed on the page`;
+          });
+        }
+
+        if (created.file) {
+          await check('get_attachment', async () => {
+            const id = created.file;
+            const args = takes('get_attachment', 'include_content') ? { id, include_content: true } : { id };
+            const saved = await call('get_attachment', args);
+            ensure(saved?.id === id && saved.uploaded_to === pageId, `get_attachment returned attachment ${saved?.id} on page ${saved?.uploaded_to}`);
+            ensure(saved.external === false, 'it is not stored as a file');
+            ensure(saved.extension === 'txt', `its extension is ${saved.extension}, not txt`);
+            if (typeof saved.content !== 'string') return `file attachment ${id}; its content was not returned`;
+            ensure(Buffer.from(saved.content, 'base64').equals(bytes), 'its content is not the file this run sent');
+            return `file attachment ${id}; content matches the file sent`;
+          });
+        }
+      }
+
       if (!listed.has('create_comment')) {
         record('SKIP', 'create_comment', 'the server does not list comment tools');
       } else {
@@ -570,8 +729,8 @@ async function main() {
       // Clean up in reverse order, also after an interruption. Each delete is a check
       // of its own; what is deleted leaves `created`.
       cleaningUp = true;
-      const remove = async (key, kind, tool, id) => {
-        const status = await check(tool, async () => {
+      const remove = async (key, kind, tool, id, name = tool) => {
+        const status = await check(name, async () => {
           await call(tool, { id });
           return `${kind} ${id} deleted`;
         });
@@ -579,6 +738,7 @@ async function main() {
         else created[key] = 0;
       };
       if (created.comment) await remove('comment', 'comment', 'delete_comment', created.comment);
+      if (created.file) await remove('file', 'file attachment', 'delete_attachment', created.file, 'delete uploaded file');
       if (created.attachment) await remove('attachment', 'attachment', 'delete_attachment', created.attachment);
       if (created.page) {
         const id = created.page;
@@ -609,6 +769,7 @@ async function main() {
     if (!(error instanceof Interrupted)) throw error;
   } finally {
     await client.close().catch(() => {});
+    await server.stop();
   }
 
   const count = status => rows.filter(row => row.status === status).length;
@@ -627,9 +788,96 @@ async function main() {
   return failed ? 1 : 0;
 }
 
-main().then(code => {
-  process.exitCode = code;
-}, error => {
-  console.error(`Smoke test stopped unexpectedly: ${redact(error instanceof Error ? error.stack ?? error.message : error)}`);
-  process.exitCode = 1;
-});
+/**
+ * Starts src/index.ts over HTTP on a free loopback port, with upload slots when the
+ * server can write, and waits for its "listening" line. Resolves with the server's
+ * address and controls, and with `error` set if it did not start.
+ */
+async function startHttpServer(config, onStderr, stopped) {
+  const port = await freePort();
+  const base = `http://${LOOPBACK}:${port}`;
+  // A new directory of its own: at startup the server removes staged files it finds there.
+  const uploadDir = config.serverWrite ? await mkdtemp(join(tmpdir(), 'bookstack-mcp-smoke-')) : '';
+  const child = spawn(process.execPath, ['--import', 'tsx', '--import', HTTP_SERVER_PRELOAD, join(root, 'src', 'index.ts')], {
+    cwd: root,
+    env: serverEnv(process.env, { transport: 'http', port, uploadDir }),
+    stdio: ['pipe', 'ignore', 'pipe'],
+    // See HTTP_SERVER_PRELOAD.
+    detached: process.platform !== 'win32',
+    windowsHide: true
+  });
+  child.stdin.on('error', () => {});
+  const exited = new Promise(resolve => {
+    child.once('exit', () => resolve());
+    child.once('error', () => resolve());
+  });
+  const running = () => child.pid !== undefined && child.exitCode === null && child.signalCode === null;
+  let startup = '';
+  child.stderr.on('data', chunk => {
+    onStderr(chunk);
+    if (startup.length < 64_000) startup += chunk.toString('utf8');
+  });
+
+  const removeUploadDir = () => {
+    if (!uploadDir) return;
+    try {
+      rmSync(uploadDir, { recursive: true, force: true });
+    } catch {
+      // Only this run's generated file can be in it.
+    }
+  };
+  const kill = () => {
+    if (running()) child.kill('SIGKILL');
+    removeUploadDir();
+  };
+  const stop = async () => {
+    if (running()) {
+      child.stdin.end();
+      const timer = setTimeout(() => child.kill('SIGKILL'), 10_000);
+      await exited;
+      clearTimeout(timer);
+    }
+    if (uploadDir) await rm(uploadDir, { recursive: true, force: true }).catch(() => {});
+  };
+
+  const error = await new Promise(resolve => {
+    let settled = false;
+    const done = reason => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.stderr.off('data', onData);
+      resolve(reason);
+    };
+    // Registered after the listener above, so `startup` already holds each new chunk.
+    const onData = () => {
+      const match = /listening on http:\/\/[^\s/]+:(\d+)/.exec(startup);
+      if (match) done(Number(match[1]) === port ? '' : `it reported port ${match[1]}, not ${port}`);
+    };
+    const timer = setTimeout(() => done(`no "listening" line within ${STARTUP_TIMEOUT_MS / 1000} s`), STARTUP_TIMEOUT_MS);
+    child.stderr.on('data', onData);
+    exited.then(() => done(`it exited (${child.signalCode ?? child.exitCode ?? 'not started'}) before listening`));
+    stopped.then(() => done('interrupted'));
+  });
+  return { base, uploads: Boolean(uploadDir), error, stop, kill };
+}
+
+// Run when started as a script; the tests import the helpers.
+function startedAsScript() {
+  try {
+    return realpathSync(process.argv[1] ?? '') === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (startedAsScript()) {
+  main().then(code => {
+    process.exitCode = code;
+  }, error => {
+    console.error(`Smoke test stopped unexpectedly: ${redact(error instanceof Error ? error.stack ?? error.message : error)}`);
+    process.exitCode = 1;
+  });
+}
+
+export { readConfig, searchTerms, serverEnv, uploadUrlProblem };

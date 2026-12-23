@@ -48,7 +48,7 @@ To test compiled code with an MCP client, configure its command as `node`, argum
 
 ### Live smoke test
 
-The automated suite only talks to mock services. Before deploying a build, `scripts/smoke-live.mjs` checks this checkout against a real BookStack. As for any manual testing, use a disposable wiki rather than a production one (see [SECURITY.md](SECURITY.md)); the script works only inside one sandbox book there. It starts `src/index.ts` with tsx over stdio using your environment, connects with the MCP SDK client, runs the checks below and prints a pass/fail table. It exits 1 if any check failed, 2 without starting the server if the environment is incomplete, and 130 after Ctrl+C (143 after SIGTERM).
+The automated suite only talks to mock services. Before deploying a build, `scripts/smoke-live.mjs` checks this checkout against a real BookStack. As for any manual testing, use a disposable wiki rather than a production one (see [SECURITY.md](SECURITY.md)); the script works only inside one sandbox book there. It starts `src/index.ts` with tsx using your environment, over stdio or, with `SMOKE_TRANSPORT=http`, over HTTP. It connects with the MCP SDK client, runs the checks below and prints a pass/fail table. It exits 1 if any check failed, 2 without starting the server if the environment is incomplete, and 130 after Ctrl+C (143 after SIGTERM).
 
 Create a sandbox book first: the script will not run without its ID. For the read checks only:
 
@@ -63,10 +63,11 @@ In PowerShell, set the variable first: `$env:SMOKE_BOOK_ID = '12'; node --env-fi
 | `BOOKSTACK_BASE_URL`, `BOOKSTACK_TOKEN_ID`, `BOOKSTACK_TOKEN_SECRET` | Required, as for the server |
 | `SMOKE_BOOK_ID` | Required: the sandbox book. If the token cannot read it, nothing else runs |
 | `SMOKE_WRITE` | `1` adds the write checks. Needs `BOOKSTACK_ENABLE_WRITE=true` |
+| `SMOKE_TRANSPORT` | `stdio` (the default) or `http`. Over HTTP the write checks also cover upload slots |
 | `SMOKE_SEARCH_QUERY` | Search for this instead of the book's name and the first page's name |
 | `BOOKSTACK_ENABLE_WRITE` | As for the server. `tools/list` must show the write tools exactly when it is `true` |
 
-The server always runs in stdio token mode: the script sets `MCP_TRANSPORT=stdio` and `MCP_OAUTH_ENABLE=false` and drops the account-mapping file variables. To check that a deployment's writer role has what the write checks need, give a separate API user on the disposable wiki the same role permissions and pass its token pair as `BOOKSTACK_TOKEN_ID` and `BOOKSTACK_TOKEN_SECRET`. Don't copy a production deployment's tokens, such as the `BOOKSTACK_WRITE_TOKEN_ID` pair, into a local `.env`.
+The server always runs in token mode: the script sets `MCP_OAUTH_ENABLE=false` and drops the account-mapping file variables. Over stdio it sets `MCP_TRANSPORT=stdio`. With `SMOKE_TRANSPORT=http` it starts the server on a free port on `127.0.0.1` and connects to `/mcp` over Streamable HTTP. It does not pass on your `MCP_HTTP_PATH`, `MCP_HTTP_ALLOWED_HOSTS`, `MCP_UPLOAD_BASE_URL`, `MCP_UPLOAD_PATH`, `BOOKSTACK_UPLOAD_DIR` or `BOOKSTACK_ALLOW_REQUEST_CREDENTIALS`, so the server uses the default paths and Host check. With `BOOKSTACK_ENABLE_WRITE=true` it turns upload slots on at the server's own address, staged in a new temporary directory that it removes at the end. To check that a deployment's writer role has what the write checks need, give a separate API user on the disposable wiki the same role permissions and pass its token pair as `BOOKSTACK_TOKEN_ID` and `BOOKSTACK_TOKEN_SECRET`. Don't copy a production deployment's tokens, such as the `BOOKSTACK_WRITE_TOKEN_ID` pair, into a local `.env`.
 
 **Read checks:** `tools/list` (every read tool on this branch; write tools only when enabled), `get_book` on the sandbox book, `get_pages` filtered to it, `search_content` for the book's name, and `get_page` in each format on the first page in the book, if it has one. Markdown of an HTML page comes from BookStack's export, so the API role needs **Export Content**.
 
@@ -74,7 +75,9 @@ The read checks also look at the book's `contents` from `get_book`, and call `ge
 
 **Write checks** (`SMOKE_WRITE=1`): create an HTML page in the sandbox book tagged `mcp-smoke=<run id>`, read it back in every format and check each is non-empty and holds the saved text, edit it with `replace_in_page`, replace its tags with `update_page` and check the content survived, add a link attachment, and add a comment when the server lists comment tools. Comments are skipped only when `get_comments` answers HTTP 404, as BookStack before v25.11 does; if comments can be listed, a failed `create_comment` fails the run. The script then deletes the comment, the attachment and the page, which goes to the recycle bin, and lists anything it could not delete. If a run is stopped before it can clean up, search the book for `[mcp-smoke]` to find what it left.
 
-**Interrupting a run:** Ctrl+C or SIGTERM lets the check in progress finish, skips the rest and still deletes what the run created. A second one stops at once and names what may be left. The server ignores Ctrl+C, so it keeps running until the clean-up is done, and it stops when the script does.
+**Upload slot checks** (`SMOKE_TRANSPORT=http` with `SMOKE_WRITE=1`): run when the server lists `create_upload_slot` and `create_file_attachment`. The script gets a slot, sends a small generated text file to its URL with one PUT and checks the byte count and SHA-256 in the answer. It attaches the file to the test page with `create_file_attachment`, reads it back with `get_attachment` and checks the content when the response includes it. The file attachment is deleted with the rest. The script sends the file only to the slot's URL on the server it started, never to another address. It does not print the URL, which works as a credential until the slot is used.
+
+**Interrupting a run:** Ctrl+C or SIGTERM lets the check in progress finish, skips the rest and still deletes what the run created. A second one stops at once and names what may be left. The server keeps running until the clean-up is done: over stdio it ignores Ctrl+C, and over HTTP it does not get it. Either way it stops when the script does.
 
 The script does not take an ID from the server it is testing on trust, since a wrong ID is the kind of fault it is meant to catch. After `create_page` it reads the page back and goes on only if it is in the sandbox book with the run's name, tag and text; otherwise it writes and deletes nothing more and prints the tag to search for. It deletes an attachment or comment only after the page's listing shows that ID with the name or text it sent, and it checks the page's name and tag again just before deleting it. Anything it cannot confirm is left where it is and its check fails, so the script does not change or delete content it did not create.
 
@@ -82,7 +85,7 @@ The output holds IDs, counts and short snippets, never tokens or page bodies. Wh
 
 ### Test upload slots by hand
 
-Upload slots exist only over HTTP, so the smoke test does not cover them. To check them against the sandbox book, start a loopback HTTP server with slots on:
+The smoke test covers upload slots with `SMOKE_TRANSPORT=http`, against a server it starts itself. To check them through an MCP client by hand, against the sandbox book, start a loopback HTTP server with slots on:
 
 ```bash
 MCP_TRANSPORT=http MCP_HTTP_HOST=127.0.0.1 BOOKSTACK_ENABLE_WRITE=true \

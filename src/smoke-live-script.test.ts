@@ -2,16 +2,20 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
+import { mkdtemp, readdir, rm } from 'node:fs/promises';
 import { createServer, IncomingMessage, Server } from 'node:http';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
-// Runs scripts/smoke-live.mjs (which starts this server over stdio) against a mock
-// BookStack, so the live smoke test is known to work before anyone points it at a
+// Runs scripts/smoke-live.mjs (which starts this server over stdio or HTTP) against a
+// mock BookStack, so the live smoke test is known to work before anyone points it at a
 // real wiki. The container build copies only src/, so there the test is skipped.
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
 const script = join(repoRoot, 'scripts', 'smoke-live.mjs');
 const skip = existsSync(script) ? false : 'scripts/ is not part of this build';
+// The script's helpers; it runs its checks only when started as a script.
+const helpers = skip ? null : await import(pathToFileURL(script).href);
 
 const BOOK_ID = 7;
 const CHAPTER_ID = 21;
@@ -58,14 +62,39 @@ function mockBookStack(options: MockOptions = {}) {
   }]]);
   const writes: string[] = [];
   const searches: string[] = [];
+  // Every file attachment BookStack was sent, kept after it is deleted.
+  const files: { uploaded_to: number; extension: string | undefined; text: string }[] = [];
   const strip = (html: string) => html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
 
+  const readBody = async (req: IncomingMessage) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    return Buffer.concat(chunks);
+  };
   const readJson = async (req: IncomingMessage) => {
-    let raw = '';
-    for await (const chunk of req) raw += chunk;
+    const raw = (await readBody(req)).toString('utf8');
     return raw ? JSON.parse(raw) : {};
   };
-
+  /** The fields of a multipart/form-data body, as the server sends a file attachment. */
+  const readForm = async (req: IncomingMessage) => {
+    const boundary = /boundary=(?:"([^"]+)"|([^;\s]+))/.exec(req.headers['content-type'] ?? '');
+    assert.ok(boundary, 'multipart request without a boundary');
+    const fields: Record<string, { value: Buffer; filename?: string }> = {};
+    // latin1 keeps every byte, so the file content survives the split.
+    const parts = (await readBody(req)).toString('latin1').split(`--${boundary[1] ?? boundary[2]}`).slice(1, -1);
+    for (const part of parts) {
+      const split = part.indexOf('\r\n\r\n');
+      const head = part.slice(0, split);
+      const name = /name="([^"]*)"/.exec(head)?.[1];
+      if (name) {
+        fields[name] = {
+          value: Buffer.from(part.slice(split + 4).replace(/\r\n$/, ''), 'latin1'),
+          filename: /filename="([^"]*)"/.exec(head)?.[1]
+        };
+      }
+    }
+    return fields;
+  };
   // A page in another book that search returns too, as BookStack's search covers the whole wiki.
   const OTHER_BOOK_PAGE = { type: 'page', id: 99, book_id: BOOK_ID + 1, chapter_id: 0, name: 'Existing page elsewhere', slug: 'elsewhere' };
 
@@ -146,16 +175,34 @@ function mockBookStack(options: MockOptions = {}) {
 
     if (path === '/api/attachments') {
       if (method === 'POST') {
-        const body = await readJson(req);
         const id = nextId++;
-        attachments.set(id, { id, name: body.name, uploaded_to: body.uploaded_to, external: true, extension: '' });
-        return json(200, attachments.get(options.attachmentReceiptId ?? id));
+        if (/^multipart\/form-data/.test(req.headers['content-type'] ?? '')) {
+          // A file: BookStack takes the extension from the file name and keeps the bytes.
+          const form = await readForm(req);
+          const file = {
+            id, name: form.name.value.toString('utf8'), uploaded_to: Number(form.uploaded_to.value.toString('utf8')),
+            external: false, extension: (form.file.filename ?? '').split('.').pop(), content: form.file.value.toString('base64')
+          };
+          attachments.set(id, file);
+          files.push({ uploaded_to: file.uploaded_to, extension: file.extension, text: form.file.value.toString('utf8') });
+        } else {
+          const body = await readJson(req);
+          attachments.set(id, { id, name: body.name, uploaded_to: body.uploaded_to, external: true, extension: '', content: body.link });
+        }
+        const { content: _c, ...receipt } = attachments.get(options.attachmentReceiptId ?? id)!;
+        return json(200, receipt);
       }
+      // Like BookStack, the listing leaves out each attachment's content.
       const pageId = Number(url.searchParams.get('filter[uploaded_to]'));
-      const data = [...attachments.values()].filter(item => item.uploaded_to === pageId);
+      const data = [...attachments.values()].filter(item => item.uploaded_to === pageId)
+        .map(({ content: _c, ...meta }) => meta);
       return json(200, { data, total: data.length });
     }
     const attachmentMatch = path.match(/^\/api\/attachments\/(\d+)$/);
+    if (method === 'GET' && attachmentMatch) {
+      const attachment = attachments.get(Number(attachmentMatch[1]));
+      return attachment ? json(200, attachment) : json(404, { error: { message: 'Not found' } });
+    }
     if (method === 'DELETE' && attachmentMatch) {
       if (options.failAttachmentDelete) return json(500, { error: { message: 'Server error' } });
       attachments.delete(Number(attachmentMatch[1]));
@@ -190,7 +237,7 @@ function mockBookStack(options: MockOptions = {}) {
   });
 
   return {
-    pages, attachments, comments, writes, searches,
+    pages, attachments, comments, writes, searches, files,
     listen: () => new Promise<string>(resolve => server.listen(0, '127.0.0.1', () =>
       resolve(`http://127.0.0.1:${(server.address() as any).port}`))),
     close: () => new Promise<void>(resolve => server.close(() => resolve()))
@@ -315,9 +362,10 @@ test('write checks create, verify and delete only their own content', { skip }, 
     const run = await writeRun(base);
     assert.equal(run.code, 0, run.stdout + run.stderr);
     assert.doesNotMatch(run.stdout, /^FAIL /m, run.stdout);
-    // Only get_book's contents option is skipped, where this server lacks it.
+    // Over stdio only upload slots are skipped, and get_book's contents option where this server lacks it.
     const skipped = run.stdout.split(/\r?\n/).filter(line => line.startsWith('SKIP ')).map(line => line.slice(7, 29).trim());
-    assert.ok(skipped.every(check => check === 'get_book no contents'), run.stdout);
+    assert.ok(skipped.every(check => ['get_book no contents', 'create_upload_slot'].includes(check)), run.stdout);
+    assert.match(run.stdout, /create_upload_slot +upload slots need the server over HTTP: set SMOKE_TRANSPORT=http/);
     for (const check of ['create_page', 'read back raw', 'read back html', 'read back markdown', 'read back text',
       'replace_in_page', 'update_page tags', 'create_attachment', 'create_comment',
       'delete_comment', 'delete_attachment', 'delete_page']) {
@@ -331,6 +379,49 @@ test('write checks create, verify and delete only their own content', { skip }, 
     assert.ok(!(run.stdout + run.stderr).includes(SECRET));
   } finally {
     await mock.close();
+  }
+});
+
+test('over HTTP the write checks also send a file through an upload slot, then delete it', { skip }, async () => {
+  const mock = mockBookStack();
+  const base = await mock.listen();
+  // The script stages uploads in a new directory in the OS temp directory: point that
+  // here to see the directory removed at the end.
+  const temp = await mkdtemp(join(tmpdir(), 'smoke-live-test-'));
+  try {
+    const run = await runScript({
+      BOOKSTACK_BASE_URL: base, BOOKSTACK_TOKEN_ID: 'example-id', BOOKSTACK_TOKEN_SECRET: SECRET,
+      BOOKSTACK_ENABLE_WRITE: 'true', SMOKE_BOOK_ID: String(BOOK_ID), SMOKE_WRITE: '1', SMOKE_TRANSPORT: 'http',
+      TMPDIR: temp, TMP: temp, TEMP: temp
+    });
+    assert.equal(run.code, 0, run.stdout + run.stderr);
+    assert.match(run.stdout, /over HTTP on a loopback port/);
+    assert.match(run.stdout, /tools\/list +\d+ tools; write tools listed; upload slot tools listed/);
+    for (const check of ['get_book', 'get_page raw', 'search_pages book', 'create_page', 'create_attachment',
+      'create_upload_slot', 'file attachment', 'get_attachment', 'create_comment',
+      'delete_comment', 'delete uploaded file', 'delete_attachment', 'delete_page']) {
+      assert.equal(rowStatus(run.stdout, check), 'PASS', `${check}\n${run.stdout}`);
+    }
+    assert.match(run.stdout, /create_upload_slot +\d+ bytes sent to the slot; SHA-256 matches/);
+    assert.match(run.stdout, /get_attachment +file attachment \d+; content matches the file sent/);
+    // BookStack got the generated text file, as a file attachment on the run's own page.
+    assert.equal(mock.files.length, 1, run.stdout);
+    assert.equal(mock.files[0].uploaded_to, 100);
+    assert.equal(mock.files[0].extension, 'txt');
+    assert.match(mock.files[0].text, /^MCP smoke test upload [0-9a-z]+ smokemarker[0-9a-f]+\n$/);
+    // Everything created was deleted, and the upload URL, a credential, was not printed.
+    assert.deepEqual([...mock.pages.keys()], [11]);
+    assert.deepEqual([...mock.attachments.keys()], [EXISTING_ATTACHMENT]);
+    assert.deepEqual([...mock.comments.keys()], [EXISTING_COMMENT]);
+    assertExistingUntouched(mock, run.stdout);
+    assert.deepEqual((await readdir(temp)).filter(name => name.startsWith('bookstack-mcp-smoke-')), [],
+      'the upload directory was left behind');
+    const output = run.stdout + run.stderr;
+    assert.ok(!output.includes(SECRET), 'token secret printed');
+    assert.ok(!output.includes('/mcp-upload/'), 'upload URL printed');
+  } finally {
+    await mock.close();
+    await rm(temp, { recursive: true, force: true });
   }
 });
 
@@ -391,6 +482,61 @@ test('a second signal stops at once and names what the clean-up had not deleted'
   } finally {
     await mock.close();
   }
+});
+
+test('the upload URL must be the server under test\'s own route for the slot', { skip }, () => {
+  const { uploadUrlProblem } = helpers;
+  const base = 'http://127.0.0.1:4100';
+  const id = 'a1B2_c3-'.repeat(5);
+  assert.equal(uploadUrlProblem(`${base}/mcp-upload/${id}`, base, id), '');
+  assert.match(uploadUrlProblem(`https://files.example.com/mcp-upload/${id}`, base, id), /points to https:\/\/files\.example\.com, not the server under test/);
+  assert.match(uploadUrlProblem(`http://127.0.0.1:4101/mcp-upload/${id}`, base, id), /points to http:\/\/127\.0\.0\.1:4101/);
+  assert.match(uploadUrlProblem(`http://localhost:4100/mcp-upload/${id}`, base, id), /points to/);
+  for (const url of [`${base}/mcp-upload/${id}?next=1`, `${base}/mcp-upload/other`, `${base}/mcp/${id}`, `${base}/mcp-upload/../mcp/${id}`]) {
+    assert.match(uploadUrlProblem(url, base, id), /is not \/mcp-upload\/<upload_id>/, url);
+  }
+  assert.match(uploadUrlProblem(`${base}/mcp-upload/${id}`, base, '../mcp'), /not URL-safe/);
+  assert.match(uploadUrlProblem(`${base}/mcp-upload/`, base, ''), /missing/);
+  assert.match(uploadUrlProblem('not a url', base, id), /not a URL/);
+  assert.match(uploadUrlProblem(`${base}/mcp-upload/${id}`, '', id), /did not turn upload slots on/);
+});
+
+test('SMOKE_TRANSPORT picks the transport; over HTTP the server gets loopback-only settings of the script\'s own', { skip }, () => {
+  const { readConfig, serverEnv } = helpers;
+  const env = { BOOKSTACK_BASE_URL: 'http://wiki.test', BOOKSTACK_TOKEN_ID: 'id', BOOKSTACK_TOKEN_SECRET: 'secret', SMOKE_BOOK_ID: '7' };
+  assert.equal(readConfig(env).transport, 'stdio');
+  assert.equal(readConfig({ ...env, SMOKE_TRANSPORT: ' HTTP ' }).transport, 'http');
+  assert.deepEqual(readConfig({ ...env, SMOKE_TRANSPORT: 'sse' }).problems, ['SMOKE_TRANSPORT must be stdio (the default) or http.']);
+
+  // A deployment's settings in the caller's environment must not reach the server under test.
+  const caller = {
+    ...env, MCP_TRANSPORT: 'http', MCP_HTTP_HOST: '0.0.0.0', MCP_HTTP_PORT: '8080', MCP_HTTP_PATH: '/other',
+    MCP_HTTP_ALLOWED_HOSTS: 'mcp.example.com', MCP_UPLOAD_BASE_URL: 'https://mcp.example.com', MCP_UPLOAD_PATH: '/up',
+    BOOKSTACK_UPLOAD_DIR: '/srv/uploads', BOOKSTACK_ALLOW_REQUEST_CREDENTIALS: 'true', MCP_OAUTH_ENABLE: 'true',
+    BOOKSTACK_TEAM_MAP_FILE: '/srv/teams.json', BOOKSTACK_USER_MAP_FILE: '/srv/users.json'
+  };
+  const stdio = serverEnv(caller);
+  assert.equal(stdio.MCP_TRANSPORT, 'stdio');
+  assert.equal(stdio.MCP_OAUTH_ENABLE, 'false');
+  assert.equal(stdio.BOOKSTACK_TEAM_MAP_FILE, undefined);
+  assert.equal(stdio.BOOKSTACK_USER_MAP_FILE, undefined);
+  assert.equal(stdio.BOOKSTACK_TOKEN_SECRET, 'secret');
+
+  const http = serverEnv(caller, { transport: 'http', port: 4100, uploadDir: '/tmp/smoke-uploads' });
+  assert.equal(http.MCP_TRANSPORT, 'http');
+  assert.equal(http.MCP_HTTP_HOST, '127.0.0.1');
+  assert.equal(http.MCP_HTTP_PORT, '4100');
+  assert.equal(http.MCP_OAUTH_ENABLE, 'false');
+  assert.equal(http.MCP_UPLOAD_BASE_URL, 'http://127.0.0.1:4100');
+  assert.equal(http.BOOKSTACK_UPLOAD_DIR, '/tmp/smoke-uploads');
+  for (const name of ['MCP_HTTP_PATH', 'MCP_HTTP_ALLOWED_HOSTS', 'MCP_UPLOAD_PATH', 'BOOKSTACK_ALLOW_REQUEST_CREDENTIALS',
+    'BOOKSTACK_TEAM_MAP_FILE', 'BOOKSTACK_USER_MAP_FILE']) {
+    assert.equal(http[name], undefined, name);
+  }
+  // Without writes there is no upload directory, so no upload slots.
+  const readOnly = serverEnv(caller, { transport: 'http', port: 4100 });
+  assert.equal(readOnly.MCP_UPLOAD_BASE_URL, undefined);
+  assert.equal(readOnly.BOOKSTACK_UPLOAD_DIR, undefined);
 });
 
 test('a failed cleanup fails the run and names what was left; missing comments are skipped', { skip }, async () => {
