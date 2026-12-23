@@ -88,6 +88,23 @@ test('a cut never splits a character outside the Basic Multilingual Plane', () =
   }
 });
 
+test('a cut never splits a grapheme: an emoji joined by U+200D, a flag or an accented letter', () => {
+  const family = '\u{1F468}\u200D\u{1F469}\u200D\u{1F467}';
+  const flag = '\u{1F1F3}\u{1F1F1}';
+  const accented = 'e\u0301';
+  // The limit of 20 falls inside each one, so the text kept ends before it.
+  assert.equal(htmlSnippetToText('x'.repeat(16) + family + 'y'.repeat(10), 20), 'x'.repeat(16) + '...');
+  assert.equal(htmlSnippetToText('x'.repeat(18) + flag + 'y'.repeat(10), 20), 'x'.repeat(18) + '...');
+  assert.equal(htmlSnippetToText('x'.repeat(19) + accented + 'y'.repeat(10), 20), 'x'.repeat(19) + '...');
+  // Text kept ahead of a match near the end would start inside each one, so it starts after it.
+  const ahead = (grapheme: string, filler: number) => `${'a'.repeat(30)}${grapheme}${'b'.repeat(filler)}<strong>vpn</strong>`;
+  assert.equal(htmlSnippetToText(ahead(family, 10), 20), `...${'b'.repeat(10)}vpn`);
+  assert.equal(htmlSnippetToText(ahead(flag, 15), 20), `...${'b'.repeat(15)}vpn`);
+  assert.equal(htmlSnippetToText(ahead(accented, 16), 20), `...${'b'.repeat(16)}vpn`);
+  // A grapheme longer than the limit is cut between code points, so some text is kept.
+  assert.equal(htmlSnippetToText('e' + '\u0301'.repeat(50), 20), 'e' + '\u0301'.repeat(19) + '...');
+});
+
 test('a cut next to an ellipsis already in the text is not marked twice', () => {
   // The text kept ends with its own "..." or "\u2026".
   assert.equal(htmlSnippetToText('alpha beta gamma... delta epsilon', 20), 'alpha beta gamma...');

@@ -26,6 +26,17 @@ const MATCH_CONTEXT = 32;
 const isHighSurrogate = (code: number) => code >= 0xd800 && code <= 0xdbff;
 const isLowSurrogate = (code: number) => code >= 0xdc00 && code <= 0xdfff;
 
+const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+
+/**
+ * Where the grapheme that holds text[index] starts and ends: a character as a reader sees
+ * it, such as a letter with its accent marks, an emoji sequence joined by U+200D, or a flag.
+ */
+function graphemeAt(text: string, index: number): { start: number; end: number } {
+  const segment = graphemes.segment(text).containing(index);
+  return segment ? { start: segment.index, end: segment.index + segment.segment.length } : { start: index, end: index };
+}
+
 // An ellipsis already in the text: BookStack's own "..." where its preview skips text, or
 // one the item's text holds.
 const STARTS_WITH_ELLIPSIS = /^(?:\.\.\.|\u2026)/;
@@ -76,8 +87,9 @@ function readSnippet(html: string): { text: string; match?: { start: number; end
 /**
  * An HTML snippet as compact plain text: tags removed, character references decoded and
  * whitespace collapsed. Text longer than `maxChars` is cut to about that many characters,
- * at spaces when they are near and never inside a character or a "...", with "..." marking
- * each cut unless the text kept already has an ellipsis there.
+ * at spaces when they are near and never inside a grapheme or a "...", with "..." marking
+ * each cut unless the text kept already has an ellipsis there. A grapheme that holds all
+ * the text kept, or the start of the first highlighted term, is cut between code points.
  *
  * The cut keeps the start of the text unless that would drop the first highlighted term, or
  * leave less than MATCH_CONTEXT characters after it. BookStack pads a preview before its
@@ -91,17 +103,24 @@ export function htmlSnippetToText(html: string, maxChars: number): string {
   const keepTo = match ? Math.min(match.end + MATCH_CONTEXT, text.length) : 0;
   if (match && keepTo > maxChars) {
     from = Math.min(keepTo - maxChars, match.start);
-    // Start at a word when one starts near, and never inside a character.
+    // Start at a word when one starts near.
     if (from > 0 && text[from - 1] !== ' ') {
       const space = text.indexOf(' ', from);
       if (space !== -1 && space < Math.min(match.start, from + maxChars * 0.25)) from = space + 1;
-      else if (isLowSurrogate(text.charCodeAt(from))) from++;
     }
-    // Nor inside a run of dots such as "...", which the mark would only lengthen.
+    // Not inside a run of dots such as "...", which the mark would only lengthen.
     if (from > 0 && text[from - 1] === '.' && text[from] === '.') {
       let end = from;
       while (text[end] === '.') end++;
       if (end <= match.start) from = end;
+    }
+    // Nor inside a grapheme, unless the match starts inside it too.
+    if (from > 0) {
+      const grapheme = graphemeAt(text, from);
+      if (grapheme.start < from) {
+        if (grapheme.end <= match.start) from = grapheme.end;
+        else if (isLowSurrogate(text.charCodeAt(from))) from++;
+      }
     }
   }
   const limit = from + maxChars;
@@ -109,8 +128,10 @@ export function htmlSnippetToText(html: string, maxChars: number): string {
   if (limit < text.length) {
     cut = text.lastIndexOf(' ', limit);
     if (cut < from + maxChars * 0.75 || (match && cut < match.end)) cut = limit;
-    // Do not split a character outside the Basic Multilingual Plane.
-    if (isHighSurrogate(text.charCodeAt(cut - 1))) cut--;
+    // Do not split a grapheme.
+    const grapheme = graphemeAt(text, cut);
+    if (grapheme.start > from) cut = grapheme.start;
+    else if (isHighSurrogate(text.charCodeAt(cut - 1))) cut--;
     // Nor a run of dots such as "...", which the mark would only lengthen.
     if (text[cut] === '.' && text[cut - 1] === '.') {
       let start = cut - 1;
