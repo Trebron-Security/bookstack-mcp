@@ -945,6 +945,23 @@ export class BookStackClient {
     return response.data;
   }
 
+  /**
+   * BookStack's page update looks up any chapter_id it is sent, so chapter_id 0 gets
+   * a 404 rather than a move. Sent book_id alone, it moves the page to that book's top
+   * level when the page is somewhere else. So chapter_id 0 is sent as book_id instead:
+   * the book_id given, or else the page's current book, read with one GET. Returns the
+   * fields that override the caller's; other chapter_id values need none.
+   */
+  private async topLevelMove(id: number, data: { book_id?: number; chapter_id?: number }): Promise<{ book_id?: number; chapter_id?: undefined }> {
+    if (data.chapter_id !== 0) return {};
+    if (data.book_id !== undefined) return { chapter_id: undefined };
+    const bookId = (await this.client.get(`/pages/${id}`)).data?.book_id;
+    if (!Number.isInteger(bookId) || bookId < 1) {
+      throw new PublicError(`Could not read the book of page ${id} to move it out of its chapter. Pass book_id with chapter_id 0.`);
+    }
+    return { book_id: bookId, chapter_id: undefined };
+  }
+
   async updatePage(id: number, data: {
     name?: string;
     html?: string;
@@ -958,7 +975,8 @@ export class BookStackClient {
     if (!this.enableWrite) {
       throw new PublicError('Write operations are disabled. Set BOOKSTACK_ENABLE_WRITE=true to enable.');
     }
-    const response = await withPageEditLock(`${this.baseUrl}#${id}`, () => this.client.put(`/pages/${id}`, data));
+    const response = await withPageEditLock(`${this.baseUrl}#${id}`, async () =>
+      this.client.put(`/pages/${id}`, { ...data, ...await this.topLevelMove(id, data) }));
     return options?.includeContent !== false
       ? await this.enhancePageResponse(response.data)
       : await this.pageWriteReceipt(response.data);
