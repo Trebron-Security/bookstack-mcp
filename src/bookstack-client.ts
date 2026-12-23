@@ -1106,16 +1106,13 @@ export class BookStackClient {
         };
       } else {
         // For text formats, fetch the content via API
-        console.error(`Exporting page ${id} as ${format}...`);
         const response = await this.client.get(`/pages/${id}/export/${format}`);
-        console.error(`Export response status: ${response.status}`);
         
         // For text formats, validate and return as string
         if (!response.data) {
           throw new PublicError(`Empty ${format} content returned from BookStack API`);
         }
         
-        console.error(`Text export length: ${response.data.length} characters`);
         return response.data;
       }
     } catch (error) {
