@@ -164,6 +164,33 @@ test('tool arguments are checked before they reach BookStack', async (t) => {
       assert.equal(new URL(sent[0], base).searchParams.get('query'), 'runbook {!is_template}');
     });
 
+    // BookStack skips an author filter with no value, and reads 'me' as the token's own
+    // user only when the value is exactly 'me'; a padded or upper-case 'me' is looked up
+    // as a slug. Either way the search would run unfiltered.
+    await t.test("author filters with no value or a padded 'me' are refused", async () => {
+      const refused: Array<[string, string, string, string]> = [
+        ['search_content', 'runbook {created_by}', '{created_by}', 'names no user'],
+        ['search_pages', 'runbook {updated_by:}', '{updated_by:}', 'names no user'],
+        ['search_content', 'runbook -{owned_by: }', '-{owned_by: }', 'names no user'],
+        ['search_content', 'runbook {created_by: me}', '{created_by: me}', "does not mean the token's own user"],
+        ['search_pages', 'runbook -{updated_by:me }', '-{updated_by:me }', "does not mean the token's own user"],
+        ['search_content', 'runbook {owned_by:ME}', '{owned_by:ME}', "does not mean the token's own user"]
+      ];
+      for (const [name, searchQuery, filter, reason] of refused) {
+        const { result, requests: sent } = await call(name, { query: searchQuery });
+        assert.equal(result.isError, true, `${name} ${searchQuery} must be refused`);
+        const text = (result.content as any)[0].text as string;
+        assert.ok(text.includes(`Search filter ${filter} ${reason}`), text);
+        assert.deepEqual(sent, [], `${name} ${searchQuery} must not call BookStack`);
+      }
+
+      for (const searchQuery of ['runbook {created_by:me}', 'runbook -{owned_by:me}', 'runbook {updated_by:meg}']) {
+        const { result, requests: sent } = await call('search_content', { query: searchQuery });
+        assert.notEqual(result.isError, true, JSON.stringify(result));
+        assert.equal(new URL(sent[0], base).searchParams.get('query'), searchQuery);
+      }
+    });
+
     // BookStack takes "exact phrases" out of the query first, then [tags], and only then
     // reads {filters}, so a filter written inside a phrase or a tag is searched as text.
     await t.test('author filters inside phrases and tags are left to BookStack', async () => {
