@@ -134,12 +134,27 @@ function checkTagLength(text: string, field: string): void {
 }
 
 /**
+ * Refuses a tag name that BookStack would drop. Its TagRepo keeps a tag only if PHP's
+ * boolval() of the trimmed name is true, which is false for '' and for '0', and
+ * saves the rest of the list without an error.
+ */
+function checkTagName(name: string, field: string): void {
+  const stored = trimAsBookStack(name);
+  if (stored === '' || stored === '0') {
+    throw new PublicError(
+      `${field} must not be ${stored === '' ? 'blank' : '"0" once trimmed'}; BookStack would drop the tag without an error.`
+    );
+  }
+}
+
+/**
  * Checks the full tag list of a create or update before it is sent, so no tag is
- * saved cut short. Absent lists and non-string fields are left to the schema.
+ * dropped or saved cut short. Absent lists and non-string fields are left to the schema.
  */
 function checkTagListLengths(tags: Tag[] | undefined): void {
   if (!Array.isArray(tags)) return;
   tags.forEach((tag, i) => {
+    if (typeof tag?.name === 'string') checkTagName(tag.name, `tags[${i}].name`);
     for (const field of ['name', 'value'] as const) {
       const text = tag?.[field];
       if (typeof text === 'string') checkTagLength(text, `tags[${i}].${field}`);
@@ -162,9 +177,10 @@ interface NormalizedTagChanges {
 /**
  * Trims names and values as BookStack does when it saves them, so a comparison
  * with stored tags sees what BookStack would store. Refuses an empty
- * request and blank names, which BookStack would silently drop, and additions
- * longer than MAX_TAG_LENGTH, which it would silently cut short. Removals are not
- * length-checked: they are only compared with stored tags, never saved.
+ * request and blank names, which BookStack would silently drop, additions named
+ * '0', which it drops too, and additions longer than MAX_TAG_LENGTH, which it would
+ * silently cut short. Removals are not checked for '0' or length: they are only
+ * compared with stored tags, never saved.
  */
 function normalizeTagChanges(changes: TagChanges): NormalizedTagChanges {
   const add = changes.add ?? [];
@@ -190,6 +206,7 @@ function normalizeTagChanges(changes: TagChanges): NormalizedTagChanges {
   return {
     add: add.map((tag, i) => {
       const { name, value = '' } = clean(tag, 'add', i);
+      checkTagName(name, `add[${i}].name`);
       checkTagLength(name, `add[${i}].name`);
       checkTagLength(value, `add[${i}].value`);
       return { name, value };
