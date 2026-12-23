@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { mergeTags, MAX_TAG_LENGTH } from './bookstack-client.js';
+import { BookStackClient, mergeTags, MAX_TAG_LENGTH } from './bookstack-client.js';
 
 const tag = (name: string, value = '') => ({ name, value });
 
@@ -77,6 +77,59 @@ test('mergeTags refuses additions longer than BookStack stores, so a repeat cann
   assert.throws(() => mergeTags([], { add: [{ name: 'Mood', value: `${emoji}\u{1F600}` }] }), /add\[0\]\.value/);
   // Removals are only compared, never saved, so a long name is not refused.
   assert.deepEqual(mergeTags([tag('Keep')], { remove: [{ name: 'n'.repeat(300) }] }).notFound, [{ name: 'n'.repeat(300) }]);
+});
+
+test('create and update tools refuse full tag lists BookStack would save cut short', async () => {
+  const saves: { method: string; path: string; body: any }[] = [];
+  const api = createServer(async (req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    const path = req.url!.split('?')[0];
+    if (req.method === 'GET') {
+      res.end(JSON.stringify(path === '/api/books' ? { data: [{ id: 2, slug: 'handbook' }], total: 1 } : { id: 2, slug: 'handbook' }));
+      return;
+    }
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const body = JSON.parse(raw);
+    saves.push({ method: req.method!, path, body });
+    res.end(JSON.stringify({ id: 1, book_id: 2, slug: 'item', name: 'Item', revision_count: 1, ...body }));
+  });
+  await new Promise<void>(resolve => api.listen(0, '127.0.0.1', resolve));
+  const client = new BookStackClient({
+    baseUrl: `http://127.0.0.1:${(api.address() as any).port}`,
+    tokenId: 'test', tokenSecret: 'test', enableWrite: true, privateSlugCache: true
+  });
+  type Tags = Array<{ name: string; value: string }>;
+  const writes: Record<string, (tags: Tags) => Promise<unknown>> = {
+    create_book: tags => client.createBook({ name: 'Book', tags }),
+    update_book: tags => client.updateBook(1, { tags }),
+    create_chapter: tags => client.createChapter({ book_id: 2, name: 'Chapter', tags }),
+    update_chapter: tags => client.updateChapter(1, { tags }),
+    create_page: tags => client.createPage({ book_id: 2, name: 'Page', markdown: 'x', tags }, { includeContent: false }),
+    update_page: tags => client.updatePage(1, { tags }, { includeContent: false }),
+    create_shelf: tags => client.createShelf({ name: 'Shelf', tags }),
+    update_shelf: tags => client.updateShelf(1, { tags }),
+  };
+  try {
+    for (const [tool, write] of Object.entries(writes)) {
+      await assert.rejects(write([tag('Keep'), tag('Source', `https://example.com/${'a'.repeat(172)}`)]),
+        /tags\[1\]\.value is longer than 191 characters, the most BookStack stores; it would be saved cut short\.$/, tool);
+      await assert.rejects(write([tag(` ${'n'.repeat(192)} `, 'x')]), /tags\[0\]\.name is longer than 191 characters/, tool);
+      // MySQL counts characters, so 192 emoji are refused although 191 fit.
+      await assert.rejects(write([tag('Mood', '\u{1F600}'.repeat(192))]), /tags\[0\]\.value is longer/, tool);
+    }
+    assert.deepEqual(saves, [], 'a refused list must not reach BookStack');
+
+    // The longest stored length, measured after trimming and in code points, is sent as given.
+    const fits = [tag('n'.repeat(191), `  ${'v'.repeat(191)}  `), tag('Mood', '\u{1F600}'.repeat(191))];
+    for (const [tool, write] of Object.entries(writes)) {
+      await write(fits);
+      assert.deepEqual(saves.at(-1)?.body.tags, fits, tool);
+    }
+    assert.equal(saves.length, Object.keys(writes).length);
+  } finally {
+    await new Promise<void>(resolve => api.close(() => resolve()));
+  }
 });
 
 // A mock BookStack that follows the API's update semantics: a PUT changes only the
@@ -331,6 +384,15 @@ test('update_tags merges tags and saves only the tag list, through MCP', async (
       await fails({ type: 'page', id: 1, add: Array.from({ length: 101 }, (_, i) => ({ name: `t${i}` })) }, / at add/);
       await fails({ type: 'page', id: 1, add: [{ name: 'Source', value: 'v'.repeat(192) }] }, /add\[0\]\.value is longer than 191 characters/);
       await fails({ type: 'book', id: 2, add: [{ name: 'n'.repeat(192) }] }, /add\[0\]\.name is longer than 191 characters/);
+    });
+
+    await t.test('a full tag list with a value too long to store is refused with the same message', async () => {
+      const before = writes.length;
+      const result = await client.callTool({ name: 'update_page', arguments: { id: 1, tags: [tag('Keep'), tag('Source', 'v'.repeat(192))] } });
+      assert.equal(result.isError, true, JSON.stringify(result));
+      assert.match((result.content as any[])[0].text, /tags\[1\]\.value is longer than 191 characters, the most BookStack stores/);
+      assert.equal(writes.length, before, 'a refused list must not write');
+      assert.deepEqual(plain('/api/pages/1'), [tag('Environment', 'Dev'), tag('Reviewed')]);
     });
 
     await t.test('a value of the longest stored length is saved whole, and a repeat adds nothing', async () => {

@@ -179,7 +179,7 @@ To replace the whole list instead, send `tags` to `update_page`, `update_book`, 
 {"id": 42, "tags": [{"name": "Environment", "value": "Production"}, {"name": "Reviewed", "value": ""}]}
 ```
 
-Omitting `tags` preserves them; `tags: []` removes all. An empty `value` makes a name-only tag. Page tag-only updates need no `html` or `markdown` and preserve editor source. Book, chapter, page, and shelf create/update tools support tags; retain every tag you intend to keep when supplying a replacement.
+Omitting `tags` preserves them; `tags: []` removes all. An empty `value` makes a name-only tag. Here and in the create tools, each tag name and value may be at most 191 characters after trimming; a longer one is refused before anything is saved, as BookStack would cut it short. Page tag-only updates need no `html` or `markdown` and preserve editor source. Book, chapter, page, and shelf create/update tools support tags; retain every tag you intend to keep when supplying a replacement.
 
 ### Create, move, or reorder
 

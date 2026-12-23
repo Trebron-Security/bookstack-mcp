@@ -96,6 +96,33 @@ const MAX_TAG_CHANGES = 100;
  */
 export const MAX_TAG_LENGTH = 191;
 
+/**
+ * Refuses a tag name or value that is longer than MAX_TAG_LENGTH after trimming,
+ * as BookStack trims before it stores. field names it in the error, such as
+ * add[0].value or tags[2].name.
+ */
+function checkTagLength(text: string, field: string): void {
+  if ([...text.trim()].length > MAX_TAG_LENGTH) {
+    throw new PublicError(
+      `${field} is longer than ${MAX_TAG_LENGTH} characters, the most BookStack stores; it would be saved cut short.`
+    );
+  }
+}
+
+/**
+ * Checks the full tag list of a create or update before it is sent, so no tag is
+ * saved cut short. Absent lists and non-string fields are left to the schema.
+ */
+function checkTagListLengths(tags: Tag[] | undefined): void {
+  if (!Array.isArray(tags)) return;
+  tags.forEach((tag, i) => {
+    for (const field of ['name', 'value'] as const) {
+      const text = tag?.[field];
+      if (typeof text === 'string') checkTagLength(text, `tags[${i}].${field}`);
+    }
+  });
+}
+
 export interface TagChanges {
   /** Tags to append unless the same name and value is already present. A missing value is a name-only tag. */
   add?: Array<{ name: string; value?: string }>;
@@ -139,13 +166,8 @@ function normalizeTagChanges(changes: TagChanges): NormalizedTagChanges {
   return {
     add: add.map((tag, i) => {
       const { name, value = '' } = clean(tag, 'add', i);
-      for (const [field, text] of [['name', name], ['value', value]]) {
-        if ([...text].length > MAX_TAG_LENGTH) {
-          throw new PublicError(
-            `add[${i}].${field} is longer than ${MAX_TAG_LENGTH} characters, the most BookStack stores; it would be saved cut short.`
-          );
-        }
-      }
+      checkTagLength(name, `add[${i}].name`);
+      checkTagLength(value, `add[${i}].value`);
       return { name, value };
     }),
     remove: remove.map((tag, i) => {
@@ -997,6 +1019,7 @@ export class BookStackClient {
     if (!this.enableWrite) {
       throw new PublicError('Write operations are disabled. Set BOOKSTACK_ENABLE_WRITE=true to enable.');
     }
+    checkTagListLengths(data.tags);
     const response = await this.client.post('/books', data);
     return this.enhanceBookResponse(response.data);
   }
@@ -1011,6 +1034,7 @@ export class BookStackClient {
     if (!this.enableWrite) {
       throw new PublicError('Write operations are disabled. Set BOOKSTACK_ENABLE_WRITE=true to enable.');
     }
+    checkTagListLengths(data.tags);
     const response = await this.client.post('/chapters', data);
     return await this.enhanceChapterResponse(response.data);
   }
@@ -1024,6 +1048,7 @@ export class BookStackClient {
     if (!this.enableWrite) {
       throw new PublicError('Write operations are disabled. Set BOOKSTACK_ENABLE_WRITE=true to enable.');
     }
+    checkTagListLengths(data.tags);
     const response = await withEditLock(this.itemLockKey('book', id), () => this.client.put(`/books/${id}`, data));
     return this.enhanceBookResponse(response.data);
   }
@@ -1039,6 +1064,7 @@ export class BookStackClient {
     if (!this.enableWrite) {
       throw new PublicError('Write operations are disabled. Set BOOKSTACK_ENABLE_WRITE=true to enable.');
     }
+    checkTagListLengths(data.tags);
     const response = await withEditLock(this.itemLockKey('chapter', id), () => this.client.put(`/chapters/${id}`, data));
     return await this.enhanceChapterResponse(response.data);
   }
@@ -1055,6 +1081,7 @@ export class BookStackClient {
     if (!this.enableWrite) {
       throw new PublicError('Write operations are disabled. Set BOOKSTACK_ENABLE_WRITE=true to enable.');
     }
+    checkTagListLengths(data.tags);
     const response = await this.client.post('/pages', data);
     return options?.includeContent !== false
       ? await this.enhancePageResponse(response.data)
@@ -1098,6 +1125,7 @@ export class BookStackClient {
     if (!this.enableWrite) {
       throw new PublicError('Write operations are disabled. Set BOOKSTACK_ENABLE_WRITE=true to enable.');
     }
+    checkTagListLengths(data.tags);
     const response = await withEditLock(this.pageLockKey(id), () => this.client.put(`/pages/${id}`, data));
     return options?.includeContent !== false
       ? await this.enhancePageResponse(response.data)
@@ -1513,6 +1541,7 @@ export class BookStackClient {
     if (!this.enableWrite) {
       throw new PublicError('Write operations are disabled. Set BOOKSTACK_ENABLE_WRITE=true to enable.');
     }
+    checkTagListLengths(data.tags);
     const response = await this.client.post('/shelves', data);
     return this.enhanceShelfResponse(response.data);
   }
@@ -1527,6 +1556,7 @@ export class BookStackClient {
     if (!this.enableWrite) {
       throw new PublicError('Write operations are disabled. Set BOOKSTACK_ENABLE_WRITE=true to enable.');
     }
+    checkTagListLengths(data.tags);
     const response = await withEditLock(this.itemLockKey('shelf', id), () => this.client.put(`/shelves/${id}`, data));
     return this.enhanceShelfResponse(response.data);
   }
