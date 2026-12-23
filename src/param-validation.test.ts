@@ -5,9 +5,9 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
-// IDs, offsets and counts of the list, read and export tools are whole numbers in
-// BookStack's range. A value outside it is refused before any request reaches BookStack.
-test('list, read and export tools refuse fractional or out-of-range IDs, offsets and counts', async (t) => {
+// Arguments BookStack would truncate, clamp or silently ignore are refused before any
+// request reaches BookStack. One server process serves every case.
+test('tool arguments are checked before they reach BookStack', async (t) => {
   const requests: string[] = [];
   const api = createServer((req, res) => {
     requests.push(req.url!);
@@ -36,7 +36,9 @@ test('list, read and export tools refuse fractional or out-of-range IDs, offsets
   try {
     await client.connect(transport);
 
-    await t.test('invalid values never reach BookStack', async () => {
+    // IDs, offsets and counts of the list, read and export tools are whole numbers in
+    // BookStack's range.
+    await t.test('fractional or out-of-range IDs, offsets and counts are refused', async () => {
       const lists = ['get_books', 'get_pages', 'get_chapters', 'get_shelves', 'get_attachments',
         'get_comments', 'get_revisions', 'find_users', 'get_recycle_bin'];
       const invalid: Array<[string, Record<string, unknown>]> = [];
@@ -64,7 +66,7 @@ test('list, read and export tools refuse fractional or out-of-range IDs, offsets
       }
     });
 
-    await t.test('valid values and defaults are passed on unchanged', async () => {
+    await t.test('valid IDs, offsets, counts and defaults are passed on unchanged', async () => {
       const query = (url: string) => Object.fromEntries(new URL(url, base).searchParams);
 
       let { result, requests: sent } = await call('get_books', {});
@@ -92,6 +94,31 @@ test('list, read and export tools refuse fractional or out-of-range IDs, offsets
       const page = JSON.parse((result.content as any)[0].text);
       assert.equal(page.content, 'dy');
       assert.equal(page.content_offset, 2);
+    });
+
+    // BookStack resolves author filters by user slug and skips them when nothing
+    // matches, negated or not, so a numeric ID is refused in both forms.
+    await t.test('numeric author filters are refused in plain and negated form', async () => {
+      const refused: Array<[string, string, string]> = [
+        ['search_content', 'runbook {created_by:5}', '{created_by:5}'],
+        ['search_content', 'runbook -{created_by:5}', '-{created_by:5}'],
+        ['search_content', '-{owned_by:12} runbook', '-{owned_by:12}'],
+        ['search_pages', 'runbook {updated_by:7}', '{updated_by:7}'],
+        ['search_pages', 'runbook -{updated_by:7}', '-{updated_by:7}']
+      ];
+      for (const [name, searchQuery, filter] of refused) {
+        const { result, requests: sent } = await call(name, { query: searchQuery });
+        assert.equal(result.isError, true, `${name} ${searchQuery} must be refused`);
+        const text = (result.content as any)[0].text as string;
+        assert.ok(text.includes(`Search filter ${filter} takes a user slug or 'me'`), text);
+        assert.deepEqual(sent, [], `${name} ${searchQuery} must not call BookStack`);
+      }
+
+      for (const searchQuery of ['runbook {created_by:me}', 'runbook -{created_by:jane-doe} -{owned_by:me}']) {
+        const { result, requests: sent } = await call('search_content', { query: searchQuery });
+        assert.notEqual(result.isError, true, JSON.stringify(result));
+        assert.equal(new URL(sent[0], base).searchParams.get('query'), searchQuery);
+      }
     });
   } finally {
     await client.close();
