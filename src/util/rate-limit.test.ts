@@ -1,10 +1,25 @@
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { AxiosAdapter, AxiosError } from 'axios';
 import { BookStackRateLimitError, rateLimitedAdapter, retryDelay } from './rate-limit.js';
 import { Semaphore } from './semaphore.js';
 
 const config = { timeout: 30000, headers: {} } as any;
+
+// The request deadline runs on the global setTimeout, so the deadline tests use
+// node:test's mock timers: the budget ends only on tick(), after the step it must
+// interrupt, however busy the host is. Backoff waits use node:timers/promises, which
+// the mock does not reach through rate-limit.ts's named import, so they stay real.
+const mockDeadline = (t: TestContext) => t.mock.timers.enable({ apis: ['setTimeout'] });
+/** Waits, without the mocked setTimeout, until `check` holds. */
+async function until(check: () => boolean, what: string) {
+  const deadline = performance.now() + 30_000;
+  while (!check()) {
+    if (performance.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
+    await new Promise(resolve => setImmediate(resolve));
+  }
+}
+
 function limited(config: any, retryAfter: string): AxiosError {
   return new AxiosError('429', undefined, config, undefined, {
     status: 429, statusText: 'Too Many Requests', headers: { 'retry-after': retryAfter },
@@ -60,7 +75,8 @@ test('does not wait for Retry-After when it cannot fit in the remaining budget',
   assert.equal(attempts, 1);
 });
 
-test('total deadline aborts an in-flight attempt following a 429', async () => {
+test('total deadline aborts an in-flight attempt following a 429', async (t) => {
+  mockDeadline(t);
   let attempts = 0;
   const adapter = rateLimitedAdapter(async cfg => {
     if (++attempts === 1) throw limited(cfg, '0');
@@ -68,16 +84,23 @@ test('total deadline aborts an in-flight attempt following a 429', async () => {
       cfg.signal!.addEventListener!('abort', () => reject(new Error('aborted')));
     });
   }, new Semaphore(1), 30);
-  await assert.rejects(adapter(config), BookStackRateLimitError);
+  const request = assert.rejects(adapter(config), BookStackRateLimitError);
+  // The second attempt never answers; only the 30 ms budget can end it.
+  await until(() => attempts === 2, 'the attempt after the 429');
+  t.mock.timers.tick(30);
+  await request;
   assert.equal(attempts, 2);
 });
 
-test('deadline removes queued work without sending a late request or leaking permits', async () => {
+test('deadline removes queued work without sending a late request or leaking permits', async (t) => {
+  mockDeadline(t);
   const limiter = new Semaphore(1);
   await limiter.acquire();
   let attempts = 0;
   const base: AxiosAdapter = async () => { attempts++; return { data: 'ok' } as any; };
-  await assert.rejects(rateLimitedAdapter(base, limiter, 20)(config), { code: 'ETIMEDOUT' });
+  const queued = assert.rejects(rateLimitedAdapter(base, limiter, 20)(config), { code: 'ETIMEDOUT' });
+  t.mock.timers.tick(20);
+  await queued;
   limiter.release();
   assert.equal((await rateLimitedAdapter(base, limiter, 1000)(config)).data, 'ok');
   assert.equal(attempts, 1);

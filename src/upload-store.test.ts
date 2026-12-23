@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -37,6 +37,21 @@ async function upload(store: UploadStore, id: string, bytes: string) {
 }
 
 const status = (code: number) => (error: unknown) => error instanceof UploadError && error.httpStatus === code;
+
+// Slot expiry and upload deadlines run on setTimeout, setInterval and Date.now, so
+// those tests use node:test's mock timers: time moves only on tick(), and a slot
+// expires exactly when the test says, however busy the host is. Enable them before
+// the store is created, so its sweep interval is mocked too.
+const mockClock = (t: TestContext) => t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
+
+/** Waits for file system work, which the mocked clock does not drive, until `check` holds. */
+async function until(check: () => Promise<boolean>, what: string) {
+  const deadline = performance.now() + 30_000;
+  while (!(await check())) {
+    if (performance.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
+    await new Promise(resolve => setImmediate(resolve));
+  }
+}
 
 test('concurrent slot creation never exceeds the limit', async () => {
   await withStore({ maxSlots: 3 }, async (store) => {
@@ -117,12 +132,15 @@ test('an interrupted upload closes its streams, removes the partial file and the
   });
 });
 
-test('an upload that stalls past its deadline is aborted and cleaned up', async () => {
+test('an upload that stalls past its deadline is aborted and cleaned up', async (t) => {
+  mockClock(t);
   await withStore({ uploadTimeoutMs: 100 }, async (store, dir) => {
     const { id } = await store.create(OWNER, 'f.txt');
     const req = body();
     const done = store.receive(id, req);
     req.write('started but never finished');
+    await until(async () => (await readdir(dir)).length === 1, 'the partial file');
+    t.mock.timers.tick(100);
     await assert.rejects(done, status(408));
     assert.ok(req.destroyed, 'request stream torn down');
     assert.deepEqual(await readdir(dir), []);
@@ -147,12 +165,17 @@ test('shutdown waits for active uploads to close and rejects new slots', async (
   });
 });
 
-test('an upload still arriving when its slot expires is aborted', async () => {
+test('an upload still arriving when its slot expires is aborted', async (t) => {
+  mockClock(t);
   await withStore({ ttlMs: 150, uploadTimeoutMs: 60_000, sweepIntervalMs: 20 }, async (store, dir) => {
     const { id } = await store.create(OWNER, 'f.txt');
     const req = body();
     const done = store.receive(id, req);
     req.write('slow');
+    await until(async () => (await readdir(dir)).length === 1, 'the partial file');
+    t.mock.timers.tick(149);
+    assert.equal(store.pending, 1, 'still receiving just before the slot expires');
+    t.mock.timers.tick(1);
     await assert.rejects(done, status(408));
     assert.deepEqual(await readdir(dir), []);
     assert.equal(store.pending, 0);
@@ -185,14 +208,19 @@ test('shutdown waits for an attachment already in progress before removing its f
   });
 });
 
-test('expired slots are swept with their files, and a late upload or attach is refused', async () => {
+test('expired slots are swept with their files, and a late upload or attach is refused', async (t) => {
+  mockClock(t);
   await withStore({ ttlMs: 150, sweepIntervalMs: 20 }, async (store, dir) => {
     const empty = await store.create(OWNER, 'a.txt');
     const ready = await store.create(OWNER, 'b.txt');
     await upload(store, ready.id, 'staged');
     assert.equal((await readdir(dir)).length, 1);
-    await sleep(250);
+    t.mock.timers.tick(140);
+    assert.equal(store.pending, 2, 'nothing is swept before the slots expire');
+    // The sweep after expiry drops the slots at once and removes the file in the background.
+    t.mock.timers.tick(20);
     assert.equal(store.pending, 0);
+    await until(async () => (await readdir(dir)).length === 0, 'the staged file removal');
     assert.deepEqual(await readdir(dir), []);
     await assert.rejects(upload(store, empty.id, 'late'), status(404));
     await assert.rejects(store.finalize(ready.id, OWNER, async () => 'x', () => true), status(404));

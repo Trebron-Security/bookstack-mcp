@@ -65,7 +65,11 @@ To test compiled code with an MCP client, configure its command as `node`, argum
 
 The TypeScript suite covers API tool behavior, tags, raw page source, revision summaries, images, request credentials, HTTP sessions/bodies, OAuth and atomic state consumption, safe errors, rate limits, and concurrency. Python tests cover the HOL reporting contract. The suite uses mock HTTP services and store fixtures; it does not replace testing interoperability against the BookStack/client versions affected by a change.
 
-Run the checks above before submitting code, plus targeted manual testing when behavior depends on a real wiki, Redis deployment, or client UI. For a focused test during development:
+Run the checks above before submitting code, plus targeted manual testing when behavior depends on a real wiki, Redis deployment, or client UI.
+
+A test of a timeout, expiry or deadline should not wait for it in real time, which is slow and can fail on a busy host. Use node:test's mock timers (`t.mock.timers.enable()`) and move the clock with `tick()`, as the upload slot expiry tests do. The mock replaces the global timers and `Date`, but not a function imported by name from `node:timers/promises`.
+
+For a focused test during development:
 
 ```bash
 node --import tsx --test src/page-raw-format.test.ts
