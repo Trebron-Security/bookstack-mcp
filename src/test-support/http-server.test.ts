@@ -72,6 +72,46 @@ test('a reserved port taken by another server is retried on a fresh one without 
   }
 });
 
+/** A Node --import argument that runs `code` in the server process before src/index.ts. */
+const preload = (code: string) => ['--import', `data:text/javascript,${encodeURIComponent(code)}`];
+
+test('the port comes from the server itself, not from the wording of its startup line', async () => {
+  // Rewrites every "listening on" line, so the log names no port, or a wrong one.
+  const server = await startHttpServer({
+    env,
+    nodeArgs: preload(`const error = console.error;
+      console.error = (...args) => error(...args.map(arg =>
+        typeof arg === 'string' ? arg.replace(/listening on .*/, 'ready on port 1') : arg));`)
+  });
+  try {
+    assert.ok(server.port > 1);
+    assert.doesNotMatch(server.logs(), /listening on/);
+    assert.match(server.logs(), /ready on port 1/);
+    const health = await fetch(`${server.base}/health`);
+    assert.equal(health.status, 200);
+    await health.text();
+  } finally {
+    await server.stop();
+  }
+});
+
+test('a server that never reports a listening port fails with a clear message after the timeout', async () => {
+  // listen() does nothing, and a timer keeps the process alive, as for a hung startup.
+  const started = Date.now();
+  await assert.rejects(startHttpServer({
+    env,
+    startupTimeoutMs: 3_000,
+    nodeArgs: preload(`import { Server } from 'node:net';
+      Server.prototype.listen = function () { return this; };
+      setInterval(() => {}, 1000);`)
+  }), (error: Error) => {
+    assert.match(error.message, /did not start \(attempt 1: reported no listening port within 3000 ms; its last output: /);
+    assert.doesNotMatch(error.message, /attempt 2/);
+    return true;
+  });
+  assert.ok(Date.now() - started >= 3_000);
+});
+
 test('a server that fails to start for another reason is reported, not retried', async () => {
   let reservations = 0;
   await assert.rejects(startHttpServer({
