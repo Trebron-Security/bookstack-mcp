@@ -104,7 +104,10 @@ test('tool arguments are checked before they reach BookStack', async (t) => {
         ['search_content', 'runbook -{created_by:5}', '-{created_by:5}'],
         ['search_content', '-{owned_by:12} runbook', '-{owned_by:12}'],
         ['search_pages', 'runbook {updated_by:7}', '{updated_by:7}'],
-        ['search_pages', 'runbook -{updated_by:7}', '-{updated_by:7}']
+        ['search_pages', 'runbook -{updated_by:7}', '-{updated_by:7}'],
+        // BookStack trims the value, so spaces around a numeric ID still miss every slug.
+        ['search_content', 'runbook {created_by: 5}', '{created_by: 5}'],
+        ['search_pages', 'runbook -{owned_by: 12 }', '-{owned_by: 12 }']
       ];
       for (const [name, searchQuery, filter] of refused) {
         const { result, requests: sent } = await call(name, { query: searchQuery });
@@ -114,7 +117,8 @@ test('tool arguments are checked before they reach BookStack', async (t) => {
         assert.deepEqual(sent, [], `${name} ${searchQuery} must not call BookStack`);
       }
 
-      for (const searchQuery of ['runbook {created_by:me}', 'runbook -{created_by:jane-doe} -{owned_by:me}']) {
+      for (const searchQuery of ['runbook {created_by:me}', 'runbook -{created_by:jane-doe} -{owned_by:me}',
+        'runbook {updated_by: jane-doe}']) {
         const { result, requests: sent } = await call('search_content', { query: searchQuery });
         assert.notEqual(result.isError, true, JSON.stringify(result));
         assert.equal(new URL(sent[0], base).searchParams.get('query'), searchQuery);

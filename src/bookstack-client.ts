@@ -14,11 +14,12 @@ import { PublicError, logSafeError, safeError } from './util/safe-errors.js';
 // the classic way to hit it, so reject that form up front and point the caller at
 // find_users for the slug. BookStack's negated form, -{created_by:X}, looks the user up
 // the same way and is skipped the same way, so it gets the same check, quoted as written.
+// BookStack trims the value before the lookup, so {created_by: 5} is checked as 5.
 function validateUserIdFilters(query: string): void {
-  const re = /-?\{!?(?:created_by|updated_by|owned_by):([^}\s]+)\}/g;
+  const re = /-?\{!?(?:created_by|updated_by|owned_by):([^}]*)\}/g;
   for (const match of query.matchAll(re)) {
     const [filter, value] = match;
-    if (/^\d+$/.test(value)) {
+    if (/^\s*\d+\s*$/.test(value)) {
       throw new PublicError(
         `Search filter ${filter} takes a user slug or 'me', not a numeric user ID — ` +
         `BookStack resolves these filters by slug and silently returns unfiltered results for ` +

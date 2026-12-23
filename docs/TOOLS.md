@@ -88,7 +88,7 @@ Pass this to `search_content`. For pages in a known book, use `search_pages`:
 {"query": "deployment", "book_id": 12, "count": 10}
 ```
 
-For author filters, BookStack expects a **user slug** or `me`, not a numeric user ID: `"{created_by:jane-doe}"`, `"{updated_by:me}"`, or `"{owned_by:jane-doe}"`. Use `find_users` if your account can access user lookup; otherwise obtain the slug from an administrator. Numeric author filters are rejected to avoid misleading results. This includes the negated form, such as `"-{created_by:5}"`. `me` refers to the effective BookStack token account, which may be shared by many connector users.
+For author filters, BookStack expects a **user slug** or `me`, not a numeric user ID: `"{created_by:jane-doe}"`, `"{updated_by:me}"`, or `"{owned_by:jane-doe}"`. Use `find_users` if your account can access user lookup; otherwise obtain the slug from an administrator. Numeric author filters are rejected to avoid misleading results. This includes the negated form, such as `"-{created_by:5}"`, and a numeric ID with spaces around it. `me` refers to the effective BookStack token account, which may be shared by many connector users.
 
 List pagination and content pagination are separate. To continue a result list, advance `offset` by the number of returned entries until the list is exhausted. A search/list response is a preview, not the complete page body.
 
