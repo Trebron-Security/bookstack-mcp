@@ -110,6 +110,18 @@ function contentFallbackNote(format: 'markdown' | 'text', exportProblem?: Markdo
  */
 const PAGED_FALLBACK_NOTE = ' If earlier chunks of this read had another content_format or content_total_chars, restart at offset 0.';
 
+// BookStack base URLs whose export refusal has already been logged. An account without
+// Export Content is refused on every Markdown or plain-text read of a page with no stored
+// Markdown, so logging each one filled stderr with the same line. Each caller still gets
+// the reason in content_note.
+const loggedExportRefusals = new Set<string>();
+
+function logExportRefusalOnce(baseUrl: string): void {
+  if (loggedExportRefusals.has(baseUrl)) return;
+  loggedExportRefusals.add(baseUrl);
+  console.error('BookStack refused a page export (HTTP 403), which needs the Export Content permission on the API account. Pages without stored Markdown are read as HTML, or as text stripped from it. Logged once per process.');
+}
+
 function hasNonBlankText(value: unknown): value is string {
   return typeof value === 'string' && value.trim() !== '';
 }
@@ -866,8 +878,13 @@ export class BookStackClient {
           markdownExportProblem = 'empty';
         }
       } catch (error) {
-        markdownExportProblem = safeErrorDetails(error).status === 403 ? 'refused' : 'failed';
-        logSafeError(`Markdown export fallback failed for page ${id}`, error);
+        if (safeErrorDetails(error).status === 403) {
+          markdownExportProblem = 'refused';
+          logExportRefusalOnce(this.baseUrl);
+        } else {
+          markdownExportProblem = 'failed';
+          logSafeError(`Markdown export fallback failed for page ${id}`, error);
+        }
       }
     }
 
@@ -880,7 +897,8 @@ export class BookStackClient {
         const exportResponse = await this.client.get(`/pages/${id}/export/plaintext`, { responseType: 'text' });
         if (typeof exportResponse.data === 'string') pageData.text = exportResponse.data;
       } catch (error) {
-        logSafeError(`Plain-text export failed for page ${id}`, error);
+        if (safeErrorDetails(error).status === 403) logExportRefusalOnce(this.baseUrl);
+        else logSafeError(`Plain-text export failed for page ${id}`, error);
       }
       if (typeof pageData.text !== 'string') {
         const entities: Record<string, string> = { '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"', '&#39;': "'" };

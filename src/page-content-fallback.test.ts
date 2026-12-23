@@ -117,6 +117,9 @@ test('pages with content never come back empty in another format', async (t) => 
     },
     stderr: 'pipe'
   });
+  let stderr = '';
+  transport.stderr?.on('data', chunk => { stderr += chunk.toString(); });
+  const stderrLines = (pattern: RegExp) => stderr.split('\n').filter(line => pattern.test(line)).length;
   const call = async (name: string, args: Record<string, unknown>) => {
     const result = await client.callTool({ name, arguments: args });
     assert.notEqual(result.isError, true, JSON.stringify(result));
@@ -383,6 +386,29 @@ test('pages with content never come back empty in another format', async (t) => 
       assert.equal('content' in receipt, false);
       assert.equal('content_format' in receipt, false);
       assert.equal('content_note' in receipt, false);
+    });
+
+    await t.test('an export refusal is logged once, other export failures on every read', async () => {
+      // A page no other test reads, so its log lines are this test's own.
+      pages[7] = basePage(7, { editor: 'wysiwyg', html: RENDERED, raw_html: RAW, markdown: '' });
+      exportMode = 'refused';
+      for (let i = 0; i < 3; i++) await call('get_page', { id: 7 });
+      await call('get_page', { id: 7, format: 'text' });
+      await call('get_page', { id: 7, include_content: false });
+
+      exportMode = 'error';
+      await call('get_page', { id: 7 });
+      await call('get_page', { id: 7 });
+      // The server writes stderr in order, so once both failures are in, every earlier line is.
+      const failures = /Markdown export fallback failed for page 7/;
+      for (let waited = 0; stderrLines(failures) < 2 && waited < 5000; waited += 20) {
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      assert.equal(stderrLines(failures), 2, 'each failure is logged');
+      // Earlier tests were refused too; the whole process logged the refusal once.
+      assert.equal(stderrLines(/refused a page export \(HTTP 403\)/), 1);
+      assert.equal(stderrLines(/Export Content/), 1);
+      assert.equal(stderrLines(/status: 403/), 0, 'refusals are not logged per read');
     });
 
     await t.test('the page resource is labelled HTML when HTML is returned', async () => {
