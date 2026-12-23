@@ -216,9 +216,10 @@ test('book filters that cannot be applied are refused before BookStack is called
     // A term with spaces inside the braces still names the book.
     assert.deepEqual(resolveBookScope('{ book_id : 12 } vpn'), { query: 'vpn', bookId: 12, typeTerm: false });
     // An escaped quote does not end a phrase. As in BookStack's own parsing, a backslash
-    // before a line break leaves the phrase unclosed, so a term after it is a filter.
+    // before a line feed leaves the phrase unclosed, so a term after it is a filter. The
+    // line feed is kept, so the rest is not read as the phrase "a\ ".
     assert.deepEqual(resolveBookScope('"a \\" {book_id:5}" {book_id:6}'), { query: '"a \\" {book_id:5}"', bookId: 6, typeTerm: false });
-    assert.deepEqual(resolveBookScope('"a\\\n{book_id:5}"'), { query: '"a\\ "', bookId: 5, typeTerm: false });
+    assert.deepEqual(resolveBookScope('"a\\\n{book_id:5}"'), { query: '"a\\\n "', bookId: 5, typeTerm: false });
     // Text that is not a complete filter term is left alone.
     assert.deepEqual(resolveBookScope('vpn {book_id:5'), { query: 'vpn {book_id:5', bookId: undefined, typeTerm: false });
   } finally {
@@ -287,6 +288,38 @@ test('with a book filter, search_content keeps to pages and chapters unless Book
     requests.length = 0;
     await client.searchContent('vpn {type:page}', { bookId: 5, count: 1 });
     assert.equal(requests[0].get('query'), 'vpn {type:page}');
+    assert.deepEqual(refused, []);
+  } finally {
+    await close(server);
+  }
+});
+
+test('a query is read as BookStack reads it: phrases, then tags, then filters, none across a line feed', async () => {
+  const { server, client, requests, refused } = await mockSearch(ranked(10, () => 5));
+  const unchanged = (query: string, bookId?: number) =>
+    assert.deepEqual(resolveBookScope(query, bookId), { query, bookId, typeTerm: false }, JSON.stringify(query));
+  try {
+    // A tag or filter ends at the first closing character and cannot span a line feed, so
+    // this tag is plain text and the filter in it applies, while these are not filters.
+    assert.deepEqual(resolveBookScope('[a\n{book_id:5}]'), { query: '[a\n ]', bookId: 5, typeTerm: false });
+    unchanged('vpn {type:book\n}', 5);
+    unchanged('vpn {book_id:5\n}');
+    // Only a line feed stops a backslash escaping: this phrase is closed.
+    unchanged('"a\\\r{book_id:5}"');
+    // A `{` inside a filter is part of it: this is one filter, named `a {type`, which
+    // BookStack ignores.
+    unchanged('{a {type:book} vpn', 5);
+    unchanged('{x {book_id:5}');
+    // Phrases are read before tags, so a quote in a tag opens a phrase that takes in the rest.
+    unchanged('[a "b] {book_id:5}"');
+    // A phrase or tag inside braces is taken out before filters are read, and stays in the query.
+    assert.deepEqual(resolveBookScope('{book_id:[x]5} vpn'), { query: '[x] vpn', bookId: 5, typeTerm: false });
+    assert.deepEqual(resolveBookScope('{type:"a"book|page}', 5), { query: '{type:"a"page}', bookId: 5, typeTerm: true });
+    // A `-` that comes before a filter once a phrase is taken out excludes it.
+    assert.throws(() => resolveBookScope('--"a"{book_id:5}'), /Search term -\{book_id:5\} would exclude a book/);
+
+    await client.searchContent('{a {type:book} vpn', { bookId: 5, count: 1 });
+    assert.equal(requests[0].get('query'), '{type:page|chapter} {a {type:book} vpn');
     assert.deepEqual(refused, []);
   } finally {
     await close(server);
@@ -499,6 +532,27 @@ test('reading book terms out of a query takes time in step with its length', () 
   };
   for (const query of unchanged) assert.deepEqual(timed(query), { query, bookId: undefined, typeTerm: false });
   for (const [query, rest] of scoped) assert.deepEqual(timed(query), { query: rest, bookId: 5, typeTerm: false });
+});
+
+test('100,000 opening characters with nothing to close them are read in well under a second', () => {
+  const n = 100_000;
+  const timed = (query: string, bookId?: number) => {
+    const started = performance.now();
+    const result = resolveBookScope(query, bookId);
+    const elapsed = performance.now() - started;
+    assert.ok(elapsed < 500, `${JSON.stringify(query.slice(0, 12))}... took ${Math.round(elapsed)} ms`);
+    return result;
+  };
+  for (const query of [
+    // Nothing closes them, a line feed comes first, or every quote but the first is escaped.
+    '{'.repeat(n), '['.repeat(n), '"' + '\\"'.repeat(n - 1) + '\\',
+    '{\n'.repeat(n) + '}', '[\n'.repeat(n) + ']',
+    // One filter, tag or phrase takes in all the rest, so nothing after its start is a filter.
+    '{'.repeat(n) + 'type:book}', '['.repeat(n) + ' "] {book_id:5}"', '"' + '\\"'.repeat(n) + '\\\r{book_id:5}"',
+  ]) {
+    assert.deepEqual(timed(query, 5), { query, bookId: 5, typeTerm: false });
+  }
+  assert.deepEqual(timed('{\n'.repeat(n) + '{book_id:5}'), { query: '{\n'.repeat(n), bookId: 5, typeTerm: false });
 });
 
 test('search tools take book_id, validate paging and report the book filter over MCP', async () => {

@@ -55,35 +55,99 @@ function checkSearchQueryLength(query: string): void {
   }
 }
 
-// What follows the `{` of a {book_id:...} term. Sticky, so it is tried at one position
-// only, and it cannot match `}`, so it never reads past the end of the term.
-const BOOK_ID_TERM_HEAD = /\s*(!\s*)?book_id\s*:/iy;
+// How the content of a {book_id:...} term starts.
+const BOOK_ID_TERM_HEAD = /^\s*(!\s*)?book_id\s*:/i;
 
 // BookStack splits a filter term at its first `:` and keeps the name and value as written,
-// so only a term that starts exactly `{type:` chooses types. It splits the value at `|`,
-// searches the content types named exactly, skips any other name, and uses the last such
-// term in the query. A `-` before the term does not exclude: its types are still searched.
-const TYPE_TERM_HEAD = 'type:';
+// so only a term named exactly `type` chooses types. It splits the value at `|`, searches
+// the content types named exactly, skips any other name, and uses the last such term in
+// the query. A `-` before the term does not exclude: its types are still searched.
 const CONTENT_TYPES = new Set(['bookshelf', 'book', 'chapter', 'page']);
 // Books and shelves have no book_id, so a book filter can never keep them.
 const OUTSIDE_BOOK_TYPES = new Set(['bookshelf', 'book']);
 
-const LINE_BREAKS = new Set(['\n', '\r', '\u2028', '\u2029']);
+// BookStack's SearchOptions reads a query in three passes, each over what the one before
+// left: it takes out every quoted phrase, then every [tag], then every {filter}, matching
+//   -?"((?:\\.|[^"\\])*)"     -?\[(.*?)\]     -?\{(.*?)\}
+// leftmost first. PHP's `.` matches any character except a line feed. The functions below
+// find the same matches, each reading the text once.
+
+/** A match as [start, end), with the `-` before it if there is one. */
+type Span = [number, number];
 
 /**
  * Reads the phrase opened by the quote at `open`. `close` is the quote that closes it, or
- * -1. A backslash escapes the next character, except a line break: a backslash at the end
- * or before a line break leaves the phrase unclosed, and `stop` is where reading ended.
+ * -1. A backslash escapes the next character, except a line feed: a backslash at the end
+ * or before a line feed leaves the phrase unclosed, and `stop` is where reading ended.
  * Any quote between `open` and `stop` was escaped, so no phrase can open there either.
  */
-function readPhrase(query: string, open: number): { close: number; stop: number } {
-  for (let i = open + 1; i < query.length; i++) {
-    if (query[i] === '"') return { close: i, stop: i };
-    if (query[i] !== '\\') continue;
-    if (i + 1 === query.length || LINE_BREAKS.has(query[i + 1])) return { close: -1, stop: i };
+function readPhrase(text: string, open: number): { close: number; stop: number } {
+  for (let i = open + 1; i < text.length; i++) {
+    if (text[i] === '"') return { close: i, stop: i };
+    if (text[i] !== '\\') continue;
+    if (i + 1 === text.length || text[i + 1] === '\n') return { close: -1, stop: i };
     i++;
   }
-  return { close: -1, stop: query.length };
+  return { close: -1, stop: text.length };
+}
+
+/** The quoted phrases BookStack finds in `text`. */
+function phraseSpans(text: string): Span[] {
+  const spans: Span[] = [];
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] !== '"') continue;
+    const { close, stop } = readPhrase(text, i);
+    if (close < 0) {
+      i = stop;
+      continue;
+    }
+    spans.push([text[i - 1] === '-' ? i - 1 : i, close + 1]);
+    i = close;
+  }
+  return spans;
+}
+
+/**
+ * The [tags] or {filters} BookStack finds in `text`: each runs from an opening character
+ * to the first closing one after it, unless a line feed comes first.
+ */
+function bracketSpans(text: string, open: string, close: string): Span[] {
+  const spans: Span[] = [];
+  // The next closing character and line feed. Each is looked for again only once passed.
+  let nextClose = -1;
+  let nextBreak = -1;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] !== open) continue;
+    if (nextClose < i) {
+      nextClose = text.indexOf(close, i + 1);
+      if (nextClose < 0) break;
+    }
+    if (nextBreak < i) {
+      nextBreak = text.indexOf('\n', i + 1);
+      if (nextBreak < 0) nextBreak = text.length;
+    }
+    if (nextBreak < nextClose) {
+      // Every opening character before the line feed fails the same way.
+      i = nextBreak;
+      continue;
+    }
+    spans.push([text[i - 1] === '-' ? i - 1 : i, nextClose + 1]);
+    i = nextClose;
+  }
+  return spans;
+}
+
+/** `text` without `spans`, with the position in the query of each character left. */
+function withoutSpans(text: string, at: number[], spans: Span[]): { text: string; at: number[] } {
+  const pieces: string[] = [];
+  const restAt: number[] = [];
+  let from = 0;
+  for (const [start, end] of [...spans, [text.length, text.length]]) {
+    pieces.push(text.slice(from, start));
+    for (let i = from; i < start; i++) restAt.push(at[i]);
+    from = end;
+  }
+  return { text: pieces.join(''), at: restAt };
 }
 
 /**
@@ -96,9 +160,10 @@ function readPhrase(query: string, open: number): { close: number; stop: number 
  * and shelves never belong to a book, so a term naming only those is refused, and they
  * are dropped from one that also names pages or chapters, where they would use up the scan.
  *
- * Quoted phrases and [tags] are kept as written: BookStack reads them before filters, so
- * a {...} inside one is part of the phrase or tag, not a filter. The query is read once,
- * left to right, so the time taken grows only in step with its length.
+ * The query is read the way BookStack reads it, so a {...} that BookStack does not read as
+ * a filter, such as one inside a phrase, a tag or another {...}, is left alone. Each pass
+ * reads the query once, so the time taken grows only in step with its length. The rest of
+ * the query is kept as written, except that spaces left around a removed term are closed up.
  *
  * `typeTerm` says whether the query has a {type:...} term that BookStack applies, so the
  * caller can tell when the query chooses its own content types.
@@ -106,78 +171,49 @@ function readPhrase(query: string, open: number): { close: number; stop: number 
 export function resolveBookScope(query: string, bookId?: number): { query: string; bookId?: number; typeTerm: boolean } {
   const ids = new Set<number>();
   if (bookId !== undefined) ids.add(bookId);
-  // The query without its book terms: loose text, whose spacing is tidied once a term is
-  // removed, alternating with phrases and tags, which are kept exactly.
-  const pieces: { text: string; exact: boolean }[] = [];
-  let copied = 0;
-  const copyTo = (end: number) => {
-    if (end > copied) pieces.push({ text: query.slice(copied, end), exact: false });
-  };
-  let removed = false;
-  // The last {type:...} term outside phrases and tags, the one BookStack applies.
-  let typeTerm: { piece: { text: string; exact: boolean }; dash: boolean } | undefined;
-  // Each opening character is looked for again only where it could still be closed, so
-  // the query is read in one pass: once `[` or `{` has nothing to close it, no later one
-  // has either, and a quote before phraseFrom cannot open a phrase (see readPhrase).
-  let phraseFrom = 0;
-  let tags = true;
-  let filters = true;
-  let nextBrace = -1;
+  // Marks the query's characters that are in a phrase, tag or filter.
+  const inTerm = new Uint8Array(query.length);
+  // Marks characters to leave out: 1 for part of a type term, 2 for a book term.
+  const drop = new Uint8Array(query.length);
 
-  for (let i = 0; i < query.length; i++) {
-    const char = query[i];
-    let end = -1;
-    if (char === '"' && i >= phraseFrom) {
-      const phrase = readPhrase(query, i);
-      end = phrase.close;
-      if (end < 0) phraseFrom = phrase.stop + 1;
-    } else if (char === '[' && tags) {
-      end = query.indexOf(']', i + 1);
-      tags = end >= 0;
-    }
-    if (end >= 0) {
-      copyTo(i);
-      pieces.push({ text: query.slice(i, end + 1), exact: true });
-      copied = end + 1;
-      i = end;
+  let text = query;
+  let at = Array.from({ length: query.length }, (_, i) => i);
+  for (const spans of [phraseSpans, (rest: string) => bracketSpans(rest, '[', ']')]) {
+    const found = spans(text);
+    for (const [start, end] of found) for (let i = start; i < end; i++) inTerm[at[i]] = 1;
+    ({ text, at } = withoutSpans(text, at, found));
+  }
+
+  // The last {type:...} term, which BookStack applies, as BookStack reads it.
+  let typeTerm: { term: string; valueStart: number; valueEnd: number } | undefined;
+  let removed = false;
+  for (const [start, end] of bracketSpans(text, '{', '}')) {
+    for (let i = start; i < end; i++) inTerm[at[i]] = 1;
+    const term = text.slice(start, end);
+    const dash = term[0] === '-';
+    const contentStart = start + (dash ? 2 : 1);
+    const content = text.slice(contentStart, end - 1);
+    const colon = content.indexOf(':');
+    if ((colon < 0 ? content : content.slice(0, colon)) === 'type') {
+      typeTerm = { term, valueStart: colon < 0 ? end - 1 : contentStart + colon + 1, valueEnd: end - 1 };
       continue;
     }
-    if (char !== '{' || !filters) continue;
-    if (nextBrace <= i) nextBrace = query.indexOf('}', i + 1);
-    if (nextBrace < 0) {
-      filters = false;
-      continue;
-    }
-    if (query.startsWith(TYPE_TERM_HEAD, i + 1)) {
-      copyTo(i);
-      const piece = { text: query.slice(i, nextBrace + 1), exact: true };
-      pieces.push(piece);
-      typeTerm = { piece, dash: query[i - 1] === '-' };
-      copied = nextBrace + 1;
-      i = nextBrace;
-      continue;
-    }
-    BOOK_ID_TERM_HEAD.lastIndex = i + 1;
-    const head = BOOK_ID_TERM_HEAD.exec(query);
+    const head = BOOK_ID_TERM_HEAD.exec(content);
     if (!head) continue;
-    const dash = query[i - 1] === '-';
-    const term = query.slice(dash ? i - 1 : i, nextBrace + 1).slice(0, 40);
+    const shown = term.slice(0, 40);
     if (dash || head[1]) {
       throw new PublicError(
-        `Search term ${term} would exclude a book, which BookStack search cannot do. ` +
+        `Search term ${shown} would exclude a book, which BookStack search cannot do. ` +
         `Remove it, or search one book with book_id.`
       );
     }
-    const id = query.slice(BOOK_ID_TERM_HEAD.lastIndex, nextBrace).trim();
+    const id = content.slice(head[0].length).trim();
     if (!/^\d+$/.test(id) || Number(id) < 1) {
-      throw new PublicError(`Search term ${term} needs one numeric book ID, for example {book_id:12}.`);
+      throw new PublicError(`Search term ${shown} needs one numeric book ID, for example {book_id:12}.`);
     }
     ids.add(Number(id));
-    copyTo(i);
-    pieces.push({ text: ' ', exact: false });
-    copied = nextBrace + 1;
+    for (let i = start; i < end; i++) drop[at[i]] = 2;
     removed = true;
-    i = nextBrace;
   }
 
   if (ids.size > 1) {
@@ -188,45 +224,61 @@ export function resolveBookScope(query: string, bookId?: number): { query: strin
   }
   const [scoped] = ids;
   const hasTypeTerm = typeTerm !== undefined;
-  const narrowed = scoped !== undefined && typeTerm !== undefined && fitTypeTermToBook(typeTerm.piece, typeTerm.dash);
+  let narrowed = false;
+  if (scoped !== undefined && typeTerm !== undefined) {
+    const { term, valueStart, valueEnd } = typeTerm;
+    for (const i of fitTypeTermToBook(term, text.slice(valueStart, valueEnd))) {
+      drop[at[valueStart + i]] = 1;
+      narrowed = true;
+    }
+  }
   if (!removed && !narrowed) return { query, bookId: scoped, typeTerm: hasTypeTerm };
-  copyTo(query.length);
-  if (!removed) return { query: pieces.map((piece) => piece.text).join(''), bookId: scoped, typeTerm: hasTypeTerm };
-  // Close the gap a removed term left, without touching spacing inside a phrase or tag.
-  let stripped = '';
-  let loose = '';
-  for (const piece of pieces) {
-    if (!piece.exact) {
-      loose += piece.text;
+  // A removed book term counts as a space. Once one is removed, runs of spaces outside
+  // phrases, tags and filters are closed up, and spaces at either end dropped. Nothing
+  // else is touched: BookStack splits terms at spaces, but a line feed, for one, can change
+  // how it reads a phrase, tag or filter.
+  const kept: string[] = [];
+  let space = false;
+  for (let i = 0; i < query.length; i++) {
+    if (drop[i] === 1) continue;
+    if (drop[i] === 2 || (removed && query[i] === ' ' && !inTerm[i])) {
+      space = true;
       continue;
     }
-    stripped += loose.replace(/\s{2,}/g, ' ') + piece.text;
-    loose = '';
+    if (space && kept.length > 0) kept.push(' ');
+    space = false;
+    kept.push(query[i]);
   }
-  stripped += loose.replace(/\s{2,}/g, ' ');
-  return { query: stripped.trim(), bookId: scoped, typeTerm: hasTypeTerm };
+  return { query: kept.join(''), bookId: scoped, typeTerm: hasTypeTerm };
 }
 
 /**
  * Fits a {type:...} term to a book filter. A term whose content types are all books or
- * shelves is refused; books and shelves are dropped from one that also names pages or
- * chapters. Returns whether the term was changed.
+ * shelves is refused. Books and shelves are dropped from one that also names pages or
+ * chapters: returns the positions in `value` to leave out, those names and a `|` by each.
  */
-function fitTypeTermToBook(piece: { text: string }, dash: boolean): boolean {
-  const named = piece.text.slice(1 + TYPE_TERM_HEAD.length, -1).split('|');
+function fitTypeTermToBook(term: string, value: string): number[] {
+  const named = value.split('|');
   const searched = named.filter((type) => CONTENT_TYPES.has(type));
   if (searched.length > 0 && searched.every((type) => OUTSIDE_BOOK_TYPES.has(type))) {
-    const term = `${dash ? '-' : ''}${piece.text}`.slice(0, 40);
     throw new PublicError(
-      `Search term ${term} cannot be combined with book_id: only pages and chapters belong to a book. ` +
-      (dash ? 'BookStack does not exclude types: it searches the types a -{type:...} term names. ' : '') +
+      `Search term ${term.slice(0, 40)} cannot be combined with book_id: only pages and chapters belong to a book. ` +
+      (term.startsWith('-') ? 'BookStack does not exclude types: it searches the types a -{type:...} term names. ' : '') +
       `Remove the term, or name page or chapter in it.`
     );
   }
-  const kept = named.filter((type) => !OUTSIDE_BOOK_TYPES.has(type));
-  if (kept.length === named.length) return false;
-  piece.text = `{${TYPE_TERM_HEAD}${kept.join('|')}}`;
-  return true;
+  // Keep the other names, each after the first with the `|` before it.
+  const dropped: number[] = [];
+  let first = true;
+  let from = 0;
+  for (const name of named) {
+    const keep = !OUTSIDE_BOOK_TYPES.has(name);
+    if (from > 0 && (!keep || first)) dropped.push(from - 1);
+    if (keep) first = false;
+    else for (let i = from; i < from + name.length; i++) dropped.push(i);
+    from += name.length + 1;
+  }
+  return dropped;
 }
 
 function searchCount(count?: number): number {
