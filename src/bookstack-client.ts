@@ -44,6 +44,9 @@ class SaveRateLimited extends Error {
     super('BookStack rate limited the save');
   }
 }
+// Keys name the BookStack base URL and the item, not the account, so sessions
+// using different BookStack accounts still wait for each other on one item. That
+// is intended: it stops lost updates on the item whichever account saves.
 const editLocks = new Map<string, Promise<unknown>>();
 
 async function withEditLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
