@@ -89,6 +89,16 @@ function getRequiredEnvVar(name: string): string {
   return value;
 }
 
+/**
+ * z.coerce.number() reads null, false, '' and [] as 0, and update_page's chapter_id 0
+ * moves the page out of its chapter. Only a number or non-blank text is passed on to
+ * the coercion; anything else becomes NaN, which the number schema refuses.
+ */
+function numberOrText(value: unknown): unknown {
+  if (value === undefined || typeof value === 'number') return value;
+  return typeof value === 'string' && value.trim() !== '' ? value : Number.NaN;
+}
+
 function buildServer(config: BookStackConfig, uploads?: UploadContext): McpServer {
   const client = requestScopedClient(config);
   const server = new McpServer({
@@ -936,7 +946,7 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
           html: z.string().optional().describe("Optional: New HTML content"),
           markdown: z.string().optional().describe("Optional: New Markdown content"),
           book_id: z.coerce.number().int().min(1).optional().describe("Optional: Move page to this book"),
-          chapter_id: z.coerce.number().int().min(0).optional().describe("Optional: Move page into this chapter (must belong to the target book; pass 0 to move out of any chapter)"),
+          chapter_id: z.preprocess(numberOrText, z.coerce.number({ error: 'Expected a chapter ID, or 0 to move the page out of its chapter' }).int().min(0).optional()).describe("Optional: Move page into this chapter (must belong to the target book; pass 0 to move out of any chapter)"),
           priority: z.coerce.number().int().min(0).optional().describe("Optional: Sort order (non-negative integer, lower sorts first)"),
           tags: z.array(z.object({
             name: z.string(),
