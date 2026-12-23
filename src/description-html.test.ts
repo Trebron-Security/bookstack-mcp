@@ -16,7 +16,9 @@ test('book, chapter and shelf writes pass description_html through unchanged', a
   const api = createServer(async (req, res) => {
     res.setHeader('Content-Type', 'application/json');
     if (req.method === 'GET') {
-      res.end(JSON.stringify({ data: [{ id: 2, slug: 'parent-book' }], total: 1 }));
+      // update_chapter reads the chapter before a rename, to check the new name.
+      const chapter = /^\/api\/chapters\/\d+$/.test(req.url!.split('?')[0]);
+      res.end(JSON.stringify(chapter ? { id: 1, book_id: 2, name: 'New', slug: 'entity' } : { data: [{ id: 2, slug: 'parent-book' }], total: 1 }));
       return;
     }
     let body = '';
@@ -52,7 +54,8 @@ test('book, chapter and shelf writes pass description_html through unchanged', a
       assert.deepEqual(writes.at(-1), { method: 'PUT', path: `${path}/1`, body: { description_html } });
 
       // A rename must not send either description field, so the stored HTML survives it.
-      await client.callTool({ name: `update_${entity}`, arguments: { id: 1, name: 'Renamed' } });
+      const renamed = await client.callTool({ name: `update_${entity}`, arguments: { id: 1, name: 'Renamed' } });
+      assert.notEqual(renamed.isError, true, JSON.stringify(renamed));
       assert.deepEqual(writes.at(-1)?.body, { name: 'Renamed' });
 
       const writesBeforeInvalid = writes.length;

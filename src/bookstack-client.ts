@@ -40,9 +40,9 @@ class SaveRateLimited extends Error {
   }
 }
 const pageEditLocks = new Map<string, Promise<unknown>>();
-// create_chapter checks a book's chapter names and then creates one. Running those
-// one book at a time stops two calls through this process from both passing the
-// check and creating the same chapter twice.
+// create_chapter, and update_chapter when it renames, check a book's chapter names
+// and then save. Running those one book at a time stops two calls through this
+// process from both passing the check and giving the book one name twice.
 const chapterCreateLocks = new Map<string, Promise<unknown>>();
 
 async function withKeyedLock<T>(locks: Map<string, Promise<unknown>>, key: string, fn: () => Promise<T>): Promise<T> {
@@ -921,8 +921,13 @@ export class BookStackClient {
     });
   }
 
-  /** The book's first chapter with this name, compared with sameEntityName. */
-  private async findChapterByName(bookId: number, name: string): Promise<Chapter | undefined> {
+  /**
+   * The book's first chapter with this name, compared with sameEntityName. A rename
+   * passes excludeId so the chapter being renamed is not counted. action words the
+   * errors: the create or rename is never sent when this check fails.
+   */
+  private async findChapterByName(bookId: number, name: string, check: { action: 'create' | 'rename'; excludeId?: number } = { action: 'create' }): Promise<Chapter | undefined> {
+    const outcome = check.action === 'create' ? 'Nothing was created.' : 'Nothing was changed.';
     let offset = 0;
     let total: unknown;
     for (let page = 0; page < CHAPTER_LIST_MAX_PAGES; page++) {
@@ -932,13 +937,15 @@ export class BookStackClient {
           params: { 'filter[book_id]': bookId, count: CHAPTER_LIST_PAGE_SIZE, offset }
         });
       } catch (error) {
-        // Say what did not happen: the create is never sent when this check fails.
+        // Say what did not happen: the write is never sent when this check fails.
         const reason = safeError(error, 'BookStack request failed').message.replace(/\.$/, '');
-        throw new PublicError(`Could not list book ${bookId}'s chapters to check for one with the same name: ${reason}. Nothing was created.`);
+        throw new PublicError(`Could not list book ${bookId}'s chapters to check for one with the same name: ${reason}. ${outcome}`);
       }
       const chapters: Chapter[] = Array.isArray(response.data?.data) ? response.data.data : [];
       const match = chapters.find(chapter =>
-        (chapter?.book_id === undefined || Number(chapter.book_id) === bookId) && sameEntityName(chapter?.name, name));
+        (chapter?.book_id === undefined || Number(chapter.book_id) === bookId) &&
+        (check.excludeId === undefined || Number(chapter?.id) !== check.excludeId) &&
+        sameEntityName(chapter?.name, name));
       if (match) return match;
       offset += chapters.length;
       total = response.data?.total;
@@ -949,7 +956,7 @@ export class BookStackClient {
     }
     throw new PublicError(
       `Book ${bookId} has ${typeof total === 'number' ? total : `more than ${offset}`} chapters and only the first ` +
-      `${offset} were checked for one with the same name. Nothing was created. Pass allow_duplicate: true to create the chapter without the check.`
+      `${offset} were checked for one with the same name. ${outcome} Pass allow_duplicate: true to ${check.action} the chapter without the check.`
     );
   }
 
@@ -973,12 +980,50 @@ export class BookStackClient {
     book_id?: number;
     priority?: number;
     tags?: Tag[];
-  }): Promise<any> {
+  }, options?: { allowDuplicate?: boolean }): Promise<any> {
     if (!this.enableWrite) {
       throw new PublicError('Write operations are disabled. Set BOOKSTACK_ENABLE_WRITE=true to enable.');
     }
-    const response = await this.client.put(`/chapters/${id}`, data);
-    return await this.enhanceChapterResponse(response.data);
+    const save = async () => {
+      const response = await this.client.put(`/chapters/${id}`, data);
+      return await this.enhanceChapterResponse(response.data);
+    };
+    const name = data.name;
+    if (name === undefined || options?.allowDuplicate) return await save();
+
+    // A rename can give a book two chapters with one name, as a repeated create
+    // can, so it gets the same check against the book's other chapters. Keeping the
+    // current name (or changing only its case or spacing) is not a rename; nor is a
+    // move, which is not checked.
+    let current: any;
+    try {
+      current = (await this.client.get(`/chapters/${id}`)).data;
+    } catch (error) {
+      const reason = safeError(error, 'BookStack request failed').message.replace(/\.$/, '');
+      throw new PublicError(`Could not read chapter ${id} to check its new name: ${reason}. Nothing was changed.`);
+    }
+    if (sameEntityName(current?.name, name)) return await save();
+    const bookId = Number(data.book_id ?? current?.book_id);
+    if (!Number.isInteger(bookId) || bookId < 1) {
+      throw new PublicError(
+        `BookStack did not return chapter ${id}'s book, so its new name could not be checked. Nothing was changed. ` +
+        `Pass allow_duplicate: true to rename the chapter without the check.`
+      );
+    }
+    // The same per-book lock as createChapter, so a create and a rename to one name
+    // through this process cannot both pass the check.
+    return await withKeyedLock(chapterCreateLocks, `${this.baseUrl}#${bookId}`, async () => {
+      const existing = await this.findChapterByName(bookId, name, { action: 'rename', excludeId: id });
+      if (existing) {
+        const { url } = await this.enhanceChapterResponse(existing);
+        throw new PublicError(
+          `Book ${bookId} already has another chapter named ${JSON.stringify(existing.name)} ` +
+          `(chapter id ${existing.id}, ${url}). Nothing was changed. Choose another name, ` +
+          `or pass allow_duplicate: true to rename the chapter anyway.`
+        );
+      }
+      return await save();
+    });
   }
 
   async createPage(data: {
