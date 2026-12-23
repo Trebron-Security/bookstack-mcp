@@ -256,15 +256,21 @@ interface ScriptRun { code: number | null; stdout: string; stderr: string }
 // ChildProcess.kill() would end the process unconditionally on Windows instead.
 const SIGNAL_PRELOAD = "data:text/javascript,process.on('message',m=>{process.emit(m,m);process.send('ack')});process.channel.unref()";
 
+/** This process's environment without any BookStack, MCP, OAuth, smoke test or Redis settings. */
+function cleanEnv() {
+  const env: Record<string, string> = {};
+  for (const [name, value] of Object.entries(process.env)) {
+    if (typeof value === 'string' && !/^(BOOKSTACK_|MCP_|OAUTH_|SMOKE_|REDIS_)/.test(name)) env[name] = value;
+  }
+  return env;
+}
+
 /**
  * Starts the script with only the given BookStack/MCP/SMOKE variables set. `signal`
  * delivers SIGINT or SIGTERM to its handlers and resolves once they have run.
  */
 function startScript(vars: Record<string, string>) {
-  const env: Record<string, string> = {};
-  for (const [name, value] of Object.entries(process.env)) {
-    if (typeof value === 'string' && !/^(BOOKSTACK_|MCP_|OAUTH_|SMOKE_|REDIS_)/.test(name)) env[name] = value;
-  }
+  const env = cleanEnv();
   const child = spawn(process.execPath, ['--import', SIGNAL_PRELOAD, script], {
     cwd: repoRoot, env: { ...env, ...vars }, stdio: ['ignore', 'pipe', 'pipe', 'ipc']
   });
@@ -574,6 +580,70 @@ test('SMOKE_TRANSPORT picks the transport; over HTTP the server gets loopback-on
   const readOnly = serverEnv(caller, { transport: 'http', port: 4100 });
   assert.equal(readOnly.MCP_UPLOAD_BASE_URL, undefined);
   assert.equal(readOnly.BOOKSTACK_UPLOAD_DIR, undefined);
+});
+
+test('over HTTP a port taken before the server listens is replaced by a new one, with three attempts in all', { skip }, async () => {
+  const { onFreePort } = helpers;
+  const TAKEN = 'another process took its port (EADDRINUSE)';
+  /** A server start whose first `taken` ports are taken by the time it listens. */
+  const starts = (taken: number, otherError = '') => {
+    const tried: number[] = [];
+    const stopped: number[] = [];
+    let next = 4100;
+    const run = () => onFreePort(async (port: number) => {
+      tried.push(port);
+      const portTaken = tried.length <= taken;
+      return {
+        base: `http://127.0.0.1:${port}`, error: portTaken ? TAKEN : otherError, portTaken,
+        stop: async () => { stopped.push(port); }
+      };
+    }, { pickPort: async () => next++ });
+    return { run, tried, stopped };
+  };
+
+  const once = starts(1);
+  const started = await once.run();
+  assert.equal(started.error, '');
+  assert.equal(started.base, 'http://127.0.0.1:4101');
+  assert.deepEqual(once.tried, [4100, 4101]);
+  assert.deepEqual(once.stopped, [4100], 'the attempt given up is stopped');
+
+  const always = starts(Infinity);
+  const failed = await always.run();
+  assert.deepEqual(always.tried, [4100, 4101, 4102]);
+  assert.deepEqual(always.stopped, [4100, 4101], 'the caller stops the last attempt, as for any failure');
+  assert.equal(failed.error, `${TAKEN} on 3 attempts, each on a new port`);
+
+  // Any other failure is reported as it is, without another attempt.
+  const other = starts(0, 'it exited (1) before listening');
+  assert.equal((await other.run()).error, 'it exited (1) before listening');
+  assert.deepEqual(other.tried, [4100]);
+});
+
+test('the server\'s output when its port is already in use is recognised', { skip }, async () => {
+  const { portWasTaken } = helpers;
+  assert.equal(portWasTaken('BookStack MCP server listening on http://127.0.0.1:4100'), false);
+  const blocker = createServer();
+  const port = await new Promise<number>(resolve =>
+    blocker.listen(0, '127.0.0.1', () => resolve((blocker.address() as any).port)));
+  try {
+    const child = spawn(process.execPath, ['--import', 'tsx', join(repoRoot, 'src', 'index.ts')], {
+      cwd: repoRoot,
+      env: {
+        ...cleanEnv(), MCP_TRANSPORT: 'http', MCP_HTTP_HOST: '127.0.0.1', MCP_HTTP_PORT: String(port),
+        MCP_OAUTH_ENABLE: 'false', BOOKSTACK_BASE_URL: 'http://127.0.0.1:9',
+        BOOKSTACK_TOKEN_ID: 'example-id', BOOKSTACK_TOKEN_SECRET: SECRET
+      },
+      stdio: ['ignore', 'ignore', 'pipe']
+    });
+    let stderr = '';
+    child.stderr!.on('data', chunk => { stderr += chunk; });
+    const code = await new Promise(resolve => child.on('close', resolve));
+    assert.notEqual(code, 0, stderr);
+    assert.equal(portWasTaken(stderr), true, stderr);
+  } finally {
+    await new Promise(resolve => blocker.close(resolve));
+  }
 });
 
 test('a failed cleanup fails the run and names what was left; missing comments are skipped', { skip }, async () => {
