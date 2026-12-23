@@ -19,6 +19,8 @@ const SECRET = 'example-smoke-token-secret';
 const PRIVATE_BODY = 'Existing page body that must never be printed';
 
 interface MockOptions {
+  /** Awaited before each request is handled, e.g. to interrupt the script at a known point. */
+  onRequest?: (method: string, path: string) => Promise<void> | void;
   bookStatus?: number;
   failAttachmentDelete?: boolean;
   /** Every /api/comments route answers 404, as on BookStack before v25.11. */
@@ -77,6 +79,7 @@ function mockBookStack(options: MockOptions = {}) {
     };
     const text = (body: string) => res.writeHead(200, { 'Content-Type': 'text/plain' }).end(body);
     if (method !== 'GET') writes.push(`${method} ${path}`);
+    await options.onRequest?.(method, path);
 
     if (method === 'GET' && path === '/api/books') {
       return json(200, { data: [{ id: BOOK_ID, slug: 'smoke-sandbox', name: 'Smoke Sandbox' }], total: 1 });
@@ -194,19 +197,43 @@ function mockBookStack(options: MockOptions = {}) {
   };
 }
 
-/** Runs the script with only the given BookStack/MCP/SMOKE variables set. */
-function runScript(vars: Record<string, string>): Promise<{ code: number | null; stdout: string; stderr: string }> {
+interface ScriptRun { code: number | null; stdout: string; stderr: string }
+
+// Loaded into the script by startScript(): emits the signal named in each IPC message,
+// as the terminal's Ctrl+C would, then acknowledges it. A signal sent with
+// ChildProcess.kill() would end the process unconditionally on Windows instead.
+const SIGNAL_PRELOAD = "data:text/javascript,process.on('message',m=>{process.emit(m,m);process.send('ack')});process.channel.unref()";
+
+/**
+ * Starts the script with only the given BookStack/MCP/SMOKE variables set. `signal`
+ * delivers SIGINT or SIGTERM to its handlers and resolves once they have run.
+ */
+function startScript(vars: Record<string, string>) {
   const env: Record<string, string> = {};
   for (const [name, value] of Object.entries(process.env)) {
     if (typeof value === 'string' && !/^(BOOKSTACK_|MCP_|OAUTH_|SMOKE_|REDIS_)/.test(name)) env[name] = value;
   }
-  const child = spawn(process.execPath, [script], { cwd: repoRoot, env: { ...env, ...vars }, stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(process.execPath, ['--import', SIGNAL_PRELOAD, script], {
+    cwd: repoRoot, env: { ...env, ...vars }, stdio: ['ignore', 'pipe', 'pipe', 'ipc']
+  });
   let stdout = '';
   let stderr = '';
-  child.stdout.on('data', chunk => { stdout += chunk; });
-  child.stderr.on('data', chunk => { stderr += chunk; });
-  return new Promise(resolve => child.on('close', code => resolve({ code, stdout, stderr })));
+  child.stdout!.on('data', chunk => { stdout += chunk; });
+  child.stderr!.on('data', chunk => { stderr += chunk; });
+  const done = new Promise<ScriptRun>(resolve => child.on('close', code => resolve({ code, stdout, stderr })));
+  const signal = (name: 'SIGINT' | 'SIGTERM') => new Promise<void>(resolve => {
+    child.once('message', () => resolve());
+    child.send(name);
+  });
+  /** For a signal that ends the script at once, so no acknowledgement follows. */
+  const signalAndExit = async (name: 'SIGINT' | 'SIGTERM') => {
+    child.send(name);
+    await done;
+  };
+  return { done, signal, signalAndExit };
 }
+
+const runScript = (vars: Record<string, string>): Promise<ScriptRun> => startScript(vars).done;
 
 const rowStatus = (stdout: string, check: string) =>
   stdout.split(/\r?\n/).find(line => line.slice(7).startsWith(`${check} `))?.slice(0, 7).trim();
@@ -302,6 +329,65 @@ test('write checks create, verify and delete only their own content', { skip }, 
     assert.deepEqual([...mock.comments.keys()], [EXISTING_COMMENT]);
     assertExistingUntouched(mock, run.stdout);
     assert.ok(!(run.stdout + run.stderr).includes(SECRET));
+  } finally {
+    await mock.close();
+  }
+});
+
+test('SIGINT during the write checks lets the check finish, deletes what was created and exits 130', { skip }, async () => {
+  let script!: ReturnType<typeof startScript>;
+  const mock = mockBookStack({
+    // Interrupted while create_page is in flight: that check finishes, the next ones do not start.
+    onRequest: async (method, path) => {
+      if (method === 'POST' && path === '/api/pages') await script.signal('SIGINT');
+    }
+  });
+  const base = await mock.listen();
+  try {
+    script = startScript({
+      BOOKSTACK_BASE_URL: base, BOOKSTACK_TOKEN_ID: 'example-id', BOOKSTACK_TOKEN_SECRET: SECRET,
+      BOOKSTACK_ENABLE_WRITE: 'true', SMOKE_BOOK_ID: String(BOOK_ID), SMOKE_WRITE: '1'
+    });
+    const run = await script.done;
+    assert.equal(run.code, 130, run.stdout + run.stderr);
+    assert.match(run.stdout, /SIGINT: finishing the check in progress, then deleting what this run created\. Press Ctrl\+C again to stop at once\./);
+    assert.equal(rowStatus(run.stdout, 'create_page'), 'PASS', run.stdout);
+    for (const check of ['read back raw', 'replace_in_page', 'update_page tags', 'create_attachment', 'create_comment']) {
+      assert.equal(rowStatus(run.stdout, check), undefined, `${check} ran\n${run.stdout}`);
+    }
+    assert.equal(rowStatus(run.stdout, 'delete_page'), 'PASS', run.stdout);
+    assert.match(run.stdout, /Interrupted by SIGINT/);
+    assert.deepEqual([...mock.pages.keys()], [11]);
+    assertExistingUntouched(mock, run.stdout);
+  } finally {
+    await mock.close();
+  }
+});
+
+test('a second signal stops at once and names what the clean-up had not deleted', { skip }, async () => {
+  let script!: ReturnType<typeof startScript>;
+  const mock = mockBookStack({
+    onRequest: async (method, path) => {
+      // The first SIGTERM arrives while the link attachment is created, the second
+      // while it is being deleted; the script exits before the delete is answered.
+      if (method === 'POST' && path === '/api/attachments') await script.signal('SIGTERM');
+      if (method === 'DELETE' && path.startsWith('/api/attachments/')) await script.signalAndExit('SIGTERM');
+    }
+  });
+  const base = await mock.listen();
+  try {
+    script = startScript({
+      BOOKSTACK_BASE_URL: base, BOOKSTACK_TOKEN_ID: 'example-id', BOOKSTACK_TOKEN_SECRET: SECRET,
+      BOOKSTACK_ENABLE_WRITE: 'true', SMOKE_BOOK_ID: String(BOOK_ID), SMOKE_WRITE: '1'
+    });
+    const run = await script.done;
+    assert.equal(run.code, 143, run.stdout + run.stderr);
+    assert.equal(rowStatus(run.stdout, 'create_attachment'), 'PASS', run.stdout);
+    assert.equal(rowStatus(run.stdout, 'create_comment'), undefined, run.stdout);
+    assert.match(run.stdout, /SIGTERM again: stopping at once/);
+    assert.match(run.stdout, /Check for these and remove them by hand: attachment \d+; page 100 in book 7\./);
+    assert.match(run.stdout, /Search the sandbox book for \[mcp-smoke=[0-9a-z]+\]/);
+    assert.ok(mock.pages.has(100), 'the page was deleted after the script stopped');
   } finally {
     await mock.close();
   }

@@ -11,8 +11,10 @@
 // by the server under test is never trusted on its own: the script edits or deletes
 // only what it has read back as its own (sandbox book, run name, run tag, saved text),
 // so a server that returns the wrong ID cannot make it touch other content.
-// Prints a pass/fail table; exits 1 if any check failed and 2 if the environment is
-// incomplete. See CONTRIBUTING.md.
+// Ctrl+C (SIGINT) or SIGTERM stops it after the check in progress and still deletes
+// what the run created; a second one stops it at once and names what may be left.
+// Prints a pass/fail table; exits 1 if any check failed, 2 if the environment is
+// incomplete and 130 (SIGINT) or 143 (SIGTERM) when interrupted. See CONTRIBUTING.md.
 //
 // Output is limited to IDs, counts and short snippets: never tokens or page bodies.
 import { randomBytes } from 'node:crypto';
@@ -42,6 +44,10 @@ const WRITE_CHECK_TOOLS = ['create_page', 'update_page', 'replace_in_page', 'cre
 // raw first: the other formats are judged against whether the page has stored HTML.
 const FORMATS = ['raw', 'html', 'markdown', 'text'];
 const TAG = 'mcp-smoke';
+// Ctrl+C reaches every process in the terminal's process group, the server included.
+// The server ignores it, so it is still running to delete what the run created; the
+// script closes it when done.
+const STDIO_SERVER_PRELOAD = "data:text/javascript,process.on('SIGINT',()=>{})";
 
 const USAGE = `Usage, from the repository root after npm ci:
   SMOKE_BOOK_ID=<sandbox book id> node --env-file=.env scripts/smoke-live.mjs
@@ -133,6 +139,16 @@ function ensure(condition, message) {
   if (!condition) throw new Error(message);
 }
 
+/** Thrown instead of starting a check once the run is interrupted. */
+class Interrupted extends Error {}
+
+// The first SIGINT or SIGTERM sets `stopSignal`: no new check starts, except the
+// clean-up's, which run once `cleaningUp` is set.
+let stopSignal = '';
+let cleaningUp = false;
+
+const exitCodeFor = signal => (signal === 'SIGTERM' ? 143 : 130);
+
 const rows = [];
 
 function record(status, check, detail = '') {
@@ -143,6 +159,7 @@ function record(status, check, detail = '') {
 
 /** Runs one check and records it. Returns PASS, SKIP or FAIL. */
 async function check(name, fn) {
+  if (stopSignal && !cleaningUp) throw new Interrupted(stopSignal);
   try {
     const detail = await fn();
     if (detail instanceof Skip) {
@@ -186,17 +203,61 @@ async function main() {
   // Server diagnostics go to stderr. Keep the end of it for a failure report;
   // the server never logs credentials or page content.
   let stderrTail = '';
+  const printServerLog = () => {
+    const lines = redact(stderrTail).split(/\r?\n/).filter(Boolean).slice(-20);
+    if (lines.length) console.log(`\nServer stderr, last ${lines.length} lines:\n${lines.map(line => `  ${line}`).join('\n')}`);
+  };
+
+  // What this run has confirmed as its own and not yet deleted, by kind.
+  const created = { page: 0, attachment: 0, comment: 0 };
+  const describeCreated = () => [
+    created.comment && `comment ${created.comment}`,
+    created.attachment && `attachment ${created.attachment}`,
+    created.page && `page ${created.page} in book ${bookId}`
+  ].filter(Boolean);
+  let writesStarted = false;
+  let killServer = () => {};
+
+  // The first signal lets the check in progress finish, then runs the clean-up; the
+  // second stops at once.
+  let exiting = false;
+  const onSignal = signal => {
+    const again = signal === 'SIGINT' ? 'Press Ctrl+C again' : 'Send it again';
+    if (exiting) return;
+    if (!stopSignal) {
+      stopSignal = signal;
+      const next = cleaningUp ? 'already deleting what this run created'
+        : writesStarted ? 'finishing the check in progress, then deleting what this run created'
+          : 'stopping after the check in progress';
+      console.log(`\n${signal}: ${next}. ${again} to stop at once.`);
+      return;
+    }
+    console.log(`\n${signal} again: stopping at once, before the clean-up is done.`);
+    const left = describeCreated();
+    if (left.length) console.log(`The clean-up did not finish. Check for these and remove them by hand: ${left.join('; ')}.`);
+    if (writesStarted) console.log(`Search the sandbox book for [${TAG}=${runId}] to find anything else this run saved.`);
+    exiting = true;
+    killServer();
+    // Exit once what was printed has reached stdout, which may be a pipe.
+    process.stdout.write('', () => process.exit(exitCodeFor(stopSignal)));
+  };
+  process.on('SIGINT', onSignal);
+  process.on('SIGTERM', onSignal);
+
   const transport = new StdioClientTransport({
     command: process.execPath,
-    args: ['--import', 'tsx', join(root, 'src', 'index.ts')],
+    args: ['--import', 'tsx', '--import', STDIO_SERVER_PRELOAD, join(root, 'src', 'index.ts')],
     cwd: root,
     env: serverEnv(process.env),
     stderr: 'pipe'
   });
   transport.stderr?.on('data', chunk => { stderrTail = (stderrTail + chunk.toString('utf8')).slice(-8000); });
-  const printServerLog = () => {
-    const lines = redact(stderrTail).split(/\r?\n/).filter(Boolean).slice(-20);
-    if (lines.length) console.log(`\nServer stderr, last ${lines.length} lines:\n${lines.map(line => `  ${line}`).join('\n')}`);
+  killServer = () => {
+    try {
+      if (transport.pid) process.kill(transport.pid);
+    } catch {
+      // Already gone.
+    }
   };
 
   const client = new Client({ name: 'bookstack-mcp-smoke', version: '1.0.0' });
@@ -392,7 +453,6 @@ async function main() {
     const before = `smokebefore${hex}`;
     const after = `smokeafter${hex}`;
     const pageName = `MCP smoke test ${runId}`;
-    const created = { page: 0, attachment: 0, comment: 0 };
 
     /**
      * Reads page `id` back with get_page and lists why it is not the page this run
@@ -415,6 +475,7 @@ async function main() {
 
     try {
       const createStatus = await check('create_page', async () => {
+        writesStarted = true;
         const receipt = await call('create_page', {
           book_id: bookId,
           name: pageName,
@@ -506,16 +567,19 @@ async function main() {
         });
       }
     } finally {
-      // Clean up in reverse order. Each delete is a check of its own.
-      const remove = async (kind, tool, id) => {
+      // Clean up in reverse order, also after an interruption. Each delete is a check
+      // of its own; what is deleted leaves `created`.
+      cleaningUp = true;
+      const remove = async (key, kind, tool, id) => {
         const status = await check(tool, async () => {
           await call(tool, { id });
           return `${kind} ${id} deleted`;
         });
         if (status === 'FAIL') leftovers.push(`${kind} ${id}`);
+        else created[key] = 0;
       };
-      if (created.comment) await remove('comment', 'delete_comment', created.comment);
-      if (created.attachment) await remove('attachment', 'delete_attachment', created.attachment);
+      if (created.comment) await remove('comment', 'comment', 'delete_comment', created.comment);
+      if (created.attachment) await remove('attachment', 'attachment', 'delete_attachment', created.attachment);
       if (created.page) {
         const id = created.page;
         const status = await check('delete_page', async () => {
@@ -534,18 +598,22 @@ async function main() {
           throw new Error(`page ${id} can still be read after delete_page`);
         });
         if (status === 'FAIL') leftovers.push(`page ${id} in book ${bookId}`);
+        else created.page = 0;
       }
     }
   };
 
   try {
     await runChecks();
+  } catch (error) {
+    if (!(error instanceof Interrupted)) throw error;
   } finally {
     await client.close().catch(() => {});
   }
 
   const count = status => rows.filter(row => row.status === status).length;
   const failed = count('FAIL');
+  if (stopSignal) console.log(`\nInterrupted by ${stopSignal}: the checks after the one in progress did not run.`);
   console.log(`\n${count('PASS')} passed, ${failed} failed, ${count('SKIP')} skipped.`);
   if (leftovers.length) {
     console.log(`Not deleted, remove by hand: ${leftovers.join('; ')}.`);
@@ -555,6 +623,7 @@ async function main() {
       `If BookStack saved one, search for [${TAG}=${runId}] and delete it by hand.`);
   }
   if (failed) printServerLog();
+  if (stopSignal) return exitCodeFor(stopSignal);
   return failed ? 1 : 0;
 }
 
