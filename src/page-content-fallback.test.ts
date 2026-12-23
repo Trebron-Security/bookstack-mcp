@@ -18,7 +18,7 @@ const INCLUDE_RENDERED = '<p id="bkmrk-a"><span>Included text from page 7</span>
 const PAGING_NOTE = /restart at offset 0/;
 const CONTENT_KEYS = ['content', 'content_offset', 'content_returned_chars', 'content_truncated', 'content_next_offset'];
 
-type ExportMode = 'refused' | 'empty' | 'error' | 'ok';
+type ExportMode = 'refused' | 'unauthorized' | 'empty' | 'error' | 'ok';
 
 test('pages with content never come back empty in another format', async (t) => {
   const pages: Record<number, any> = {};
@@ -74,6 +74,8 @@ test('pages with content never come back empty in another format', async (t) => 
     if (exportMatch) {
       if (exportMode === 'refused') {
         res.writeHead(403).end(JSON.stringify({ error: { code: 403, message: 'You do not have permission to access the requested page.' } }));
+      } else if (exportMode === 'unauthorized') {
+        res.writeHead(401).end(JSON.stringify({ error: { code: 401, message: 'No matching API token was found for the provided authorization token' } }));
       } else if (exportMode === 'error') {
         res.writeHead(500).end(JSON.stringify({ error: { code: 500, message: 'Server Error' } }));
       } else {
@@ -160,6 +162,16 @@ test('pages with content never come back empty in another format', async (t) => 
       assert.equal(failed.content_format, 'html');
       assert.equal(failed.content, RENDERED);
       assert.match(failed.content_note, /export failed/);
+      assert.match(failed.content_note, /a later read may return Markdown/);
+      assert.doesNotMatch(failed.content_note, /refused|permission/);
+
+      // Only a 403 is the missing Export Content permission. A 401 after a page read that
+      // worked is not, so it is reported as a failure rather than as that permission.
+      exportMode = 'unauthorized';
+      const unauthorized = await call('get_page', { id: 1 });
+      assert.equal(unauthorized.content_format, 'html');
+      assert.match(unauthorized.content_note, /export failed/);
+      assert.doesNotMatch(unauthorized.content_note, /refused|Export Content/);
     });
 
     await t.test('markdown export available: HTML pages still read as Markdown', async () => {

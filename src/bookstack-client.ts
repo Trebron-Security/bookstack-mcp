@@ -78,7 +78,13 @@ function readEditableSource(page: any): { field: 'markdown' | 'html'; content: s
 
 const DEFAULT_CONTENT_LIMIT = 50000;
 
-/** Why get_page could not use BookStack's Markdown export, for the note on the HTML it returns instead. */
+/**
+ * Why get_page could not use BookStack's Markdown export, for the note on the HTML it returns
+ * instead. 'refused' is HTTP 403, which BookStack returns when the API account lacks the
+ * Export Content permission (the page read just before it succeeded, so the token and page
+ * access are fine). 'failed' is any other error, such as a timeout, a rate limit or a 5xx,
+ * which a later read may not hit.
+ */
 type MarkdownExportProblem = 'refused' | 'failed' | 'empty';
 
 /**
@@ -91,7 +97,7 @@ function contentFallbackNote(format: 'markdown' | 'text', exportProblem?: Markdo
   }
   const exportPart =
     exportProblem === 'refused' ? " and BookStack refused its Markdown export, which needs the Export Content permission on the API account"
-      : exportProblem === 'failed' ? " and BookStack's Markdown export failed"
+      : exportProblem === 'failed' ? " and BookStack's Markdown export failed (for example a timeout or server error; a later read may return Markdown)"
       : exportProblem === 'empty' ? " and BookStack's Markdown export returned nothing"
       : '';
   return `This page has no Markdown source (its content is stored as HTML)${exportPart}, so its rendered HTML is returned instead.`;
@@ -860,8 +866,7 @@ export class BookStackClient {
           markdownExportProblem = 'empty';
         }
       } catch (error) {
-        const { status } = safeErrorDetails(error);
-        markdownExportProblem = status === 401 || status === 403 ? 'refused' : 'failed';
+        markdownExportProblem = safeErrorDetails(error).status === 403 ? 'refused' : 'failed';
         logSafeError(`Markdown export fallback failed for page ${id}`, error);
       }
     }
