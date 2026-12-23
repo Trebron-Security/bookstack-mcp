@@ -49,6 +49,7 @@ Start with the first step that fails. Keep tokens and secrets out of screenshots
 | Symptom | Check and resolution |
 |---|---|
 | Connection refused | Check service state, network/DNS, port, and bind address. Node defaults to loopback; a reachable container needs `MCP_HTTP_HOST=0.0.0.0`. A client's `localhost` is its own machine/container |
+| Server exits with `could not listen on … EADDRINUSE` | Another process is using the HTTP port. Stop that process, or set `MCP_HTTP_PORT` to a free port and point clients at it |
 | HTTP 421 host not allowed | Add the actual client/proxy hostname to `MCP_HTTP_ALLOWED_HOSTS`, without scheme or port. Keep explicit validation enabled |
 | Container unhealthy but remote calls work | Allow `localhost` for the built-in check. If changing port 8080, update the healthcheck command too |
 | `/health` works but tools fail | Health does not validate BookStack credentials. Call `get_books`; inspect API permissions and reachability |
