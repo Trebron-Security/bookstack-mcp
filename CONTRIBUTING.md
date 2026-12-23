@@ -17,7 +17,7 @@ python3 -m unittest discover -s scripts -p 'test_report_hol.py'
 node scripts/check-plugin.mjs
 ```
 
-`npm ci` uses the lockfile and runs the `prepare` build. The explicit build is still useful after editing source. Use `npm install` when deliberately changing dependencies and commit the lockfile with that change. Run `npm audit` when evaluating dependency security; do not apply `npm audit fix --force` without reviewing its compatibility impact.
+`npm ci` uses the lockfile and runs the `prepare` build. The explicit build is still useful after editing source. `npm run type-check` checks the source as the build does (`tsconfig.json`), then the tests too (`tsconfig.test.json`); the build leaves the tests out. Use `npm install` when deliberately changing dependencies and commit the lockfile with that change. Run `npm audit` when evaluating dependency security; do not apply `npm audit fix --force` without reviewing its compatibility impact.
 
 ### Run against a test wiki
 
@@ -129,6 +129,8 @@ The suite must stay safe to run more than once at a time on one host, such as pa
 
 - Never bind a fixed port. Mock services listen on port `0` and read back the assigned port. Start the server as an HTTP process with `startHttpServer()` from `src/test-support/http-server.ts`: with a plain environment the server binds port `0` and reports the port it got; when it must know its own URL at startup (`MCP_SERVER_URL`, `MCP_UPLOAD_BASE_URL`), pass a function and the helper reserves a free port, retrying on another one if a different process takes it first. Readiness comes from the server process itself: a test-only preload reports the address its HTTP server bound, so it does not depend on the wording of the startup line or on polling a port that another run might own.
 - Wait for background work, such as staged-file cleanup or sweeps, with `waitFor()` and its generous deadline rather than a fixed sleep or retry count; a loaded host can delay timers and disk operations by seconds.
+
+A test of a timeout, expiry or deadline should not wait for it in real time, which is slow and can fail on a busy host. Use node:test's mock timers (`t.mock.timers.enable()`) and move the clock with `tick()`, as the upload slot expiry tests do. The mock replaces the global timers and `Date`, but not a function imported by name from `node:timers/promises`. If the code also reads `Date.now()` to work out time left, mock `Date` too, or a slow host still changes the result.
 
 For a focused test during development:
 
