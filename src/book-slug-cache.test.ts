@@ -12,6 +12,7 @@ test('the book slug warm reads every book page BookStack serves, up to its cap',
   let bookCount = 0;
   let maxItemCount = 500;
   let sendTotal = true;
+  let totalAhead = 0;
   let pageBooks: number[] = [];
   const listings: URLSearchParams[] = [];
   const bookReads: string[] = [];
@@ -24,7 +25,7 @@ test('the book slug warm reads every book page BookStack serves, up to its cap',
       const count = Math.max(Math.min(maxItemCount, Number(url.searchParams.get('count') ?? 100)), 1);
       const ids = range(offset + 1, Math.max(0, Math.min(count, bookCount - offset)));
       const body: Record<string, unknown> = { data: ids.map(id => ({ id, name: `Book ${id}`, slug: `book-${id}` })) };
-      if (sendTotal) body.total = bookCount;
+      if (sendTotal) body.total = bookCount + totalAhead;
       res.end(JSON.stringify(body));
     } else if (/^\/api\/books\/\d+$/.test(url.pathname)) {
       bookReads.push(url.pathname);
@@ -78,6 +79,14 @@ test('the book slug warm reads every book page BookStack serves, up to its cap',
     ]);
     assert.deepEqual(offsets(), range(0, 20).map(page => String(page * 500)));
     assert.deepEqual(bookReads, ['/api/books/11000']);
+
+    // A total that runs ahead of the books served: the first empty page ends the
+    // warm, instead of asking for the same offset again up to the cap.
+    bookCount = 300;
+    totalAhead = 1000;
+    await listPages([1]);
+    assert.deepEqual(offsets(), ['0', '300']);
+    totalAhead = 0;
 
     // A listing without a total ends at its first short page.
     sendTotal = false;
