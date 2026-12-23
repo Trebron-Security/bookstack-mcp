@@ -163,7 +163,8 @@ function withoutSpans(text: string, at: number[], spans: Span[]): { text: string
  * The query is read the way BookStack reads it, so a {...} that BookStack does not read as
  * a filter, such as one inside a phrase, a tag or another {...}, is left alone. Each pass
  * reads the query once, so the time taken grows only in step with its length. The rest of
- * the query is kept as written, except that spaces left around a removed term are closed up.
+ * the query is kept as written, except that once a book term is removed, runs of spaces
+ * outside phrases, tags and filters are closed up and spaces at either end dropped.
  *
  * `typeTerm` says whether the query has a {type:...} term that BookStack applies, so the
  * caller can tell when the query chooses its own content types.

@@ -265,6 +265,8 @@ test('with a book filter, a {type:...} term naming only books or shelves is refu
       ['{type:book} {type:page} vpn', true],
       ['{type:page|chapter} vpn', true],
       ['{type:} {type:pages} vpn', true],
+      // A filter is named by the text before its first `:`, so this is a type term too.
+      ['vpn {type}', true],
     ] as const) {
       assert.deepEqual(resolveBookScope(query, 5), { query, bookId: 5, typeTerm });
     }
