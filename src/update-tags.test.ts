@@ -43,6 +43,15 @@ test('mergeTags reports removals that matched nothing and matches exactly after 
   assert.deepEqual(notFound, [{ name: 'status' }, { name: 'Status', value: 'Done' }]);
 });
 
+test('mergeTags trims names and values as BookStack does, which is more than trim() does', () => {
+  const current = [tag('Status', 'Draft')];
+  // BookStack would store this addition as Status: Draft, which is already there.
+  assert.deepEqual(mergeTags(current, { add: [{ name: 'Status\u200b', value: '\u00adDraft\0' }] }).tags, current);
+  assert.deepEqual(mergeTags(current, { remove: [{ name: '\u2060Status\u200b' }] }).tags, []);
+  // A name of only such characters would be stored empty, and BookStack drops the tag.
+  assert.throws(() => mergeTags([], { add: [{ name: '\u200b\u00a0' }] }), /add\[0\]\.name must not be blank/);
+});
+
 test('mergeTags leaves tags it was not asked about alone, including existing duplicates', () => {
   const current = [tag('Reviewed'), tag('Reviewed'), tag('Team', 'Docs')];
   assert.deepEqual(mergeTags(current, { add: [{ name: 'Reviewed' }] }).tags, current);
@@ -71,6 +80,11 @@ test('mergeTags refuses additions longer than BookStack stores, so a repeat cann
   assert.deepEqual(mergeTags([tag('Source', fits)], { add: [{ name: 'Source', value: fits }] }).tags, [tag('Source', fits)]);
   // Lengths are measured after trimming, as BookStack trims before it stores.
   assert.deepEqual(mergeTags([], { add: [{ name: 'Source', value: `  ${fits}  ` }] }).tags, [tag('Source', fits)]);
+  // BookStack trims every request string with Laravel's Str::trim, which strips NBSP as
+  // JavaScript's trim() does, and also NUL and invisible characters such as U+200B.
+  assert.deepEqual(mergeTags([], { add: [{ name: 'Source', value: `\u00a0${fits}\u00a0` }] }).tags, [tag('Source', fits)]);
+  assert.deepEqual(mergeTags([], { add: [{ name: 'Source', value: `\u200b${fits}\0` }] }).tags, [tag('Source', fits)]);
+  assert.throws(() => mergeTags([], { add: [{ name: 'Source', value: `\u00a0${fits}v\u00a0` }] }), /add\[0\]\.value is longer/);
   // MySQL counts characters, not UTF-16 units: 191 emoji fit although their .length is 382.
   const emoji = '\u{1F600}'.repeat(191);
   assert.deepEqual(mergeTags([], { add: [{ name: 'Mood', value: emoji }] }).tags, [tag('Mood', emoji)]);
@@ -121,7 +135,8 @@ test('create and update tools refuse full tag lists BookStack would save cut sho
     assert.deepEqual(saves, [], 'a refused list must not reach BookStack');
 
     // The longest stored length, measured after trimming and in code points, is sent as given.
-    const fits = [tag('n'.repeat(191), `  ${'v'.repeat(191)}  `), tag('Mood', '\u{1F600}'.repeat(191))];
+    const fits = [tag('n'.repeat(191), `  ${'v'.repeat(191)}  `), tag('Mood', '\u{1F600}'.repeat(191)),
+      tag('Source', `\u00a0${'v'.repeat(191)}\u200b`)];
     for (const [tool, write] of Object.entries(writes)) {
       await write(fits);
       assert.deepEqual(saves.at(-1)?.body.tags, fits, tool);
