@@ -88,7 +88,7 @@ Pass this to `search_content`. For pages in a known book, use `search_pages`:
 
 For author filters, BookStack expects a **user slug** or `me`, not a numeric user ID: `"{created_by:jane-doe}"`, `"{updated_by:me}"`, or `"{owned_by:jane-doe}"`. Use `find_users` if your account can access user lookup; otherwise obtain the slug from an administrator. Numeric author filters are rejected to avoid misleading results. `me` refers to the effective BookStack token account, which may be shared by many connector users.
 
-List pagination and content pagination are separate. To continue a result list, advance `offset` by the number of returned entries until the list is exhausted. A search/list response is a preview, not the complete page body.
+List pagination and content pagination are separate. To continue a result list, advance `offset` by the number of returned entries until the list is exhausted. A search/list response is a preview, not the complete page body. On the list, read and export tools, IDs, `offset` and `count` must be whole numbers. IDs start at 1 and `offset` at 0. A list tool's `count` is 1 to 500.
 
 ### Read a large page
 

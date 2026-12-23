@@ -1,0 +1,100 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { fileURLToPath } from 'node:url';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+
+// IDs, offsets and counts of the list, read and export tools are whole numbers in
+// BookStack's range. A value outside it is refused before any request reaches BookStack.
+test('list, read and export tools refuse fractional or out-of-range IDs, offsets and counts', async (t) => {
+  const requests: string[] = [];
+  const api = createServer((req, res) => {
+    requests.push(req.url!);
+    res.setHeader('Content-Type', 'application/json');
+    const id = /\/(\d+)(?:\?|$)/.exec(req.url!)?.[1];
+    res.end(JSON.stringify(id
+      ? { id: Number(id), book_id: 1, slug: `item-${id}`, name: `Item ${id}`, markdown: 'Body', html: '<p>Body</p>' }
+      : { data: [], total: 0 }));
+  });
+  await new Promise<void>(resolve => api.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${(api.address() as any).port}`;
+  const env = Object.fromEntries(Object.entries(process.env).filter((e): e is [string, string] => typeof e[1] === 'string'));
+  const client = new Client({ name: 'param-validation', version: '1' });
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: ['--import', 'tsx', fileURLToPath(new URL('./index.ts', import.meta.url))],
+    env: { ...env, MCP_TRANSPORT: 'stdio', MCP_OAUTH_ENABLE: 'false', BOOKSTACK_BASE_URL: base, BOOKSTACK_TOKEN_ID: 't', BOOKSTACK_TOKEN_SECRET: 't' },
+    stderr: 'pipe'
+  });
+  /** The BookStack requests one tool call made. */
+  const call = async (name: string, args: Record<string, unknown>) => {
+    requests.length = 0;
+    const result = await client.callTool({ name, arguments: args });
+    return { result, requests: [...requests] };
+  };
+  try {
+    await client.connect(transport);
+
+    await t.test('invalid values never reach BookStack', async () => {
+      const lists = ['get_books', 'get_pages', 'get_chapters', 'get_shelves', 'get_attachments',
+        'get_comments', 'get_revisions', 'find_users', 'get_recycle_bin'];
+      const invalid: Array<[string, Record<string, unknown>]> = [];
+      for (const name of lists) {
+        for (const offset of [-1, 1.5]) invalid.push([name, { offset }]);
+        for (const count of [0, 2.5, 501]) invalid.push([name, { count }]);
+      }
+      for (const id of [0, -1, 1.5, '2.5']) {
+        for (const name of ['get_book', 'get_page', 'get_chapter', 'get_shelf', 'get_attachment', 'get_comment']) {
+          invalid.push([name, { id }]);
+        }
+        for (const name of ['export_page', 'export_book', 'export_chapter']) {
+          invalid.push([name, { id, format: 'markdown' }]);
+        }
+        invalid.push(['get_pages', { book_id: id }], ['get_pages', { chapter_id: id }],
+          ['get_chapters', { book_id: id }], ['get_comments', { page_id: id }]);
+      }
+      for (const name of ['get_page', 'get_revision', 'get_revision_changes']) {
+        invalid.push([name, { id: 1, offset: 1.5 }], [name, { id: 1, offset: -1 }]);
+      }
+      for (const [name, args] of invalid) {
+        const { result, requests: sent } = await call(name, args);
+        assert.equal(result.isError, true, `${name} ${JSON.stringify(args)} must be refused`);
+        assert.deepEqual(sent, [], `${name} ${JSON.stringify(args)} must not call BookStack`);
+      }
+    });
+
+    await t.test('valid values and defaults are passed on unchanged', async () => {
+      const query = (url: string) => Object.fromEntries(new URL(url, base).searchParams);
+
+      let { result, requests: sent } = await call('get_books', {});
+      assert.notEqual(result.isError, true, JSON.stringify(result));
+      assert.deepEqual(query(sent[0]), { offset: '0', count: '50' });
+
+      ({ result, requests: sent } = await call('get_books', { offset: '10', count: '500' }));
+      assert.notEqual(result.isError, true, JSON.stringify(result));
+      assert.deepEqual(query(sent[0]), { offset: '10', count: '500' });
+
+      ({ result, requests: sent } = await call('get_chapters', { book_id: '3', count: 1 }));
+      assert.notEqual(result.isError, true, JSON.stringify(result));
+      assert.deepEqual(query(sent[0]), { offset: '0', count: '1', 'filter[book_id]': '3' });
+
+      ({ result, requests: sent } = await call('get_chapters', {}));
+      assert.notEqual(result.isError, true, JSON.stringify(result));
+      assert.deepEqual(query(sent[0]), { offset: '0', count: '50' });
+
+      ({ result, requests: sent } = await call('get_pages', { book_id: 2, chapter_id: '4' }));
+      assert.notEqual(result.isError, true, JSON.stringify(result));
+      assert.deepEqual(query(sent[0]), { offset: '0', count: '50', 'filter[book_id]': '2', 'filter[chapter_id]': '4' });
+
+      ({ result, requests: sent } = await call('get_page', { id: '1', offset: '2', limit: 2 }));
+      assert.notEqual(result.isError, true, JSON.stringify(result));
+      const page = JSON.parse((result.content as any)[0].text);
+      assert.equal(page.content, 'dy');
+      assert.equal(page.content_offset, 2);
+    });
+  } finally {
+    await client.close();
+    await new Promise<void>(resolve => api.close(() => resolve()));
+  }
+});
