@@ -275,8 +275,8 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
     {
       description: "List books with optional filter/sort.",
       inputSchema: {
-        offset: z.coerce.number().default(0),
-        count: z.coerce.number().max(500).default(50),
+        offset: z.coerce.number().int().min(0).default(0),
+        count: z.coerce.number().int().min(1).max(500).default(50),
         sort: z.string().optional(),
         filter: z.record(z.string(), z.any()).optional()
       }
@@ -299,7 +299,7 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
     {
       description: "Get a book with its contents tree (every chapter and page). Pass include_contents: false (include_content: false also works) for metadata, description and tags only.",
       inputSchema: {
-        id: z.coerce.number().min(1),
+        id: z.coerce.number().int().min(1),
         include_contents: z.boolean().optional().describe("Defaults to true. Set false to leave out the contents tree, which is large for big books; get_chapters and get_pages list part of it."),
         include_content: z.boolean().optional().describe("Same as include_contents.")
       }
@@ -317,10 +317,10 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
     {
       description: "List pages with previews.",
       inputSchema: {
-        book_id: z.coerce.number().optional(),
-        chapter_id: z.coerce.number().optional(),
-        offset: z.coerce.number().default(0),
-        count: z.coerce.number().max(500).default(50),
+        book_id: z.coerce.number().int().min(1).optional(),
+        chapter_id: z.coerce.number().int().min(1).optional(),
+        offset: z.coerce.number().int().min(0).default(0),
+        count: z.coerce.number().int().min(1).max(500).default(50),
         sort: z.string().optional(),
         filter: z.record(z.string(), z.any()).optional()
       }
@@ -345,9 +345,9 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
     {
       description: "Get a page. Returns one format (default markdown); use offset/limit + content_next_offset to paginate large pages. If markdown or text is unavailable for a page that has content, its rendered HTML is returned instead: check content_format and content_note. That HTML is the reader view; to edit the page, read format raw and send that back. Pass include_content: false for metadata and content_total_chars without the body.",
       inputSchema: {
-        id: z.coerce.number().min(1),
+        id: z.coerce.number().int().min(1),
         format: z.enum(["markdown", "html", "text", "raw"]).optional().describe("Which content format to return. Defaults to markdown. 'html' is the rendered page as readers see it (includes resolved, content filtering applied); 'raw' is the stored editor HTML. 'text' is BookStack's plain-text export, starting with the page name. To edit a page, check its 'editor' field: for HTML (WYSIWYG) pages read 'raw' and send it back as update_page.html; for Markdown pages read 'markdown' and send it back as update_page.markdown, because saving html clears the stored Markdown source."),
-        offset: z.coerce.number().min(0).optional().describe("Character offset into the content to start from (default 0). For the next chunk, pass content_next_offset with the same format. If a chunk's content_format or content_total_chars differs from the first chunk's, the page changed or came back in another format: restart at offset 0."),
+        offset: z.coerce.number().int().min(0).optional().describe("Character offset into the content to start from (default 0). For the next chunk, pass content_next_offset with the same format. If a chunk's content_format or content_total_chars differs from the first chunk's, the page changed or came back in another format: restart at offset 0."),
         limit: z.coerce.number().min(1).max(200000).optional().describe("Max characters of content to return (default 50000)"),
         include_content: z.boolean().optional().describe("Defaults to true. Set false for the page's metadata (revision_count, updated_at, tags, editor, content_format, content_total_chars and similar) without the body; offset and limit are then ignored."),
         include_contents: z.boolean().optional().describe("Same as include_content.")
@@ -371,9 +371,9 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
     {
       description: "List chapters; optional book_id.",
       inputSchema: {
-        book_id: z.coerce.number().optional(),
-        offset: z.coerce.number().default(0),
-        count: z.coerce.number().default(50)
+        book_id: z.coerce.number().int().min(1).optional(),
+        offset: z.coerce.number().int().min(0).default(0),
+        count: z.coerce.number().int().min(1).max(500).default(50)
       }
     },
     async (args) => {
@@ -389,7 +389,7 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
     {
       description: "Get a chapter.",
       inputSchema: {
-        id: z.coerce.number().min(1)
+        id: z.coerce.number().int().min(1)
       }
     },
     async (args) => {
@@ -405,7 +405,7 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
     {
       description: "Export a page (PDF/ZIP return download URL).",
       inputSchema: {
-        id: z.coerce.number().min(1),
+        id: z.coerce.number().int().min(1),
         format: z.enum(["html", "pdf", "markdown", "plaintext", "zip"])
       }
     },
@@ -428,7 +428,7 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
     {
       description: "Export a book.",
       inputSchema: {
-        id: z.coerce.number().min(1),
+        id: z.coerce.number().int().min(1),
         format: z.enum(["html", "pdf", "markdown", "plaintext", "zip"])
       }
     },
@@ -451,7 +451,7 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
     {
       description: "Export a chapter.",
       inputSchema: {
-        id: z.coerce.number().min(1),
+        id: z.coerce.number().int().min(1),
         format: z.enum(["html", "pdf", "markdown", "plaintext", "zip"])
       }
     },
@@ -498,8 +498,8 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
     {
       description: "List shelves (book collections).",
       inputSchema: {
-        offset: z.coerce.number().default(0),
-        count: z.coerce.number().max(500).default(50),
+        offset: z.coerce.number().int().min(0).default(0),
+        count: z.coerce.number().int().min(1).max(500).default(50),
         sort: z.string().optional(),
         filter: z.record(z.string(), z.any()).optional()
       }
@@ -522,7 +522,7 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
     {
       description: "Get a shelf including its books.",
       inputSchema: {
-        id: z.coerce.number().min(1)
+        id: z.coerce.number().int().min(1)
       }
     },
     async (args) => {
@@ -538,8 +538,8 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
     {
       description: "List attachments (files and links).",
       inputSchema: {
-        offset: z.coerce.number().default(0),
-        count: z.coerce.number().max(500).default(50),
+        offset: z.coerce.number().int().min(0).default(0),
+        count: z.coerce.number().int().min(1).max(500).default(50),
         sort: z.string().optional(),
         filter: z.record(z.string(), z.any()).optional()
       }
@@ -579,9 +579,9 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
     {
       description: "List comments (optional page_id). BookStack v25.11+.",
       inputSchema: {
-        page_id: z.coerce.number().optional(),
-        offset: z.coerce.number().default(0),
-        count: z.coerce.number().max(500).default(50),
+        page_id: z.coerce.number().int().min(1).optional(),
+        offset: z.coerce.number().int().min(0).default(0),
+        count: z.coerce.number().int().min(1).max(500).default(50),
         sort: z.string().optional()
       }
     },
@@ -603,7 +603,7 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
     {
       description: "Get a comment. BookStack v25.11+.",
       inputSchema: {
-        id: z.coerce.number().min(1)
+        id: z.coerce.number().int().min(1)
       }
     },
     async (args) => {
@@ -620,8 +620,8 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
       description: "List saved page revisions (optional page_id), without their content. Use sort '-id' for newest first. BookStack v26.12+.",
       inputSchema: {
         page_id: z.coerce.number().int().min(1).optional(),
-        offset: z.coerce.number().default(0),
-        count: z.coerce.number().max(500).default(50),
+        offset: z.coerce.number().int().min(0).default(0),
+        count: z.coerce.number().int().min(1).max(500).default(50),
         sort: z.string().optional()
       }
     },
@@ -645,7 +645,7 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
       inputSchema: {
         id: z.coerce.number().int().min(1).describe("Revision ID from get_revisions"),
         format: z.enum(["raw", "html", "markdown"]).optional().describe("Which content format to return. Defaults to 'raw', the stored HTML. 'html' is the rendered revision; 'markdown' is empty unless the revision was saved from Markdown."),
-        offset: z.coerce.number().min(0).optional().describe("Character offset into the content to start from (default 0)"),
+        offset: z.coerce.number().int().min(0).optional().describe("Character offset into the content to start from (default 0)"),
         limit: z.coerce.number().min(1).max(200000).optional().describe("Max characters of content to return (default 50000)")
       }
     },
@@ -667,7 +667,7 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
       description: "Get an HTML diff of what a revision changed from the one before it. previous_revision_id is null for the oldest revision. Use offset/limit + content_next_offset to paginate. BookStack v26.12+.",
       inputSchema: {
         id: z.coerce.number().int().min(1).describe("Revision ID from get_revisions"),
-        offset: z.coerce.number().min(0).optional().describe("Character offset into the diff to start from (default 0)"),
+        offset: z.coerce.number().int().min(0).optional().describe("Character offset into the diff to start from (default 0)"),
         limit: z.coerce.number().min(1).max(200000).optional().describe("Max characters of the diff to return (default 50000)")
       }
     },
@@ -687,8 +687,8 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
         name: z.string().optional(),
         email: z.string().optional(),
         slug: z.string().optional(),
-        offset: z.coerce.number().default(0),
-        count: z.coerce.number().max(500).default(50),
+        offset: z.coerce.number().int().min(0).default(0),
+        count: z.coerce.number().int().min(1).max(500).default(50),
         sort: z.string().optional()
       }
     },
@@ -714,8 +714,8 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
     {
       description: "List recycle-bin items. Admin token required.",
       inputSchema: {
-        offset: z.coerce.number().default(0),
-        count: z.coerce.number().max(500).default(50),
+        offset: z.coerce.number().int().min(0).default(0),
+        count: z.coerce.number().int().min(1).max(500).default(50),
         sort: z.string().optional()
       }
     },
