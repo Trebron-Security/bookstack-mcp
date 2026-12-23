@@ -777,7 +777,7 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
       {
         description: "Create a new chapter within a book",
         inputSchema: {
-          book_id: z.coerce.number().min(1).describe("Book ID where the chapter will be created"),
+          book_id: z.coerce.number().int().min(1).describe("Book ID where the chapter will be created"),
           name: z.string().describe("Chapter name"),
           description: z.string().optional().describe("Optional: Chapter description"),
           description_html: descriptionHtmlSchema,
@@ -806,7 +806,7 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
       {
         description: "Update an existing book",
         inputSchema: {
-          id: z.coerce.number().min(1),
+          id: z.coerce.number().int().min(1),
           name: z.string().optional().describe("New book name"),
           description: z.string().optional().describe("New book description"),
           description_html: descriptionHtmlSchema,
@@ -834,11 +834,11 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
       {
         description: "Update an existing chapter. Pass book_id to move the chapter to a different book, or priority to reorder it within its book.",
         inputSchema: {
-          id: z.coerce.number().min(1),
+          id: z.coerce.number().int().min(1),
           name: z.string().optional().describe("New chapter name"),
           description: z.string().optional().describe("New chapter description"),
           description_html: descriptionHtmlSchema,
-          book_id: z.coerce.number().min(1).optional().describe("Optional: Move chapter to this book"),
+          book_id: z.coerce.number().int().min(1).optional().describe("Optional: Move chapter to this book"),
           priority: z.coerce.number().int().min(0).optional().describe("Optional: Reorder chapter within its book (non-negative integer, lower sorts first)"),
           tags: z.array(z.object({
             name: z.string(),
@@ -867,8 +867,8 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
         description: "Create a new page in BookStack. Pass include_content: false for a short receipt (id, revision_count, url and similar) when you do not need the saved content returned.",
         inputSchema: {
           name: z.string().describe("Page name"),
-          book_id: z.coerce.number().min(1).describe("Book ID where the page will be created"),
-          chapter_id: z.coerce.number().optional().describe("Optional: Chapter ID if page should be in a chapter"),
+          book_id: z.coerce.number().int().min(1).describe("Book ID where the page will be created"),
+          chapter_id: z.coerce.number().int().min(1).optional().describe("Optional: Chapter ID if page should be in a chapter"),
           html: z.string().optional().describe("Optional: HTML content"),
           markdown: z.string().optional().describe("Optional: Markdown content"),
           tags: z.array(z.object({
@@ -900,12 +900,12 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
       {
         description: "Update an existing page. Pass book_id (and optionally chapter_id) to move the page to a different location, or priority to reorder it. To change one passage of a page, replace_in_page avoids resending the whole source. Pass include_content: false for a short receipt when you do not need the saved content returned.",
         inputSchema: {
-          id: z.coerce.number().min(1),
+          id: z.coerce.number().int().min(1),
           name: z.string().optional().describe("Optional: New page name"),
           html: z.string().optional().describe("Optional: New HTML content"),
           markdown: z.string().optional().describe("Optional: New Markdown content"),
-          book_id: z.coerce.number().min(1).optional().describe("Optional: Move page to this book"),
-          chapter_id: z.coerce.number().optional().describe("Optional: Move page into this chapter (must belong to the target book; pass 0 to move out of any chapter)"),
+          book_id: z.coerce.number().int().min(1).optional().describe("Optional: Move page to this book"),
+          chapter_id: z.coerce.number().int().min(0).optional().describe("Optional: Move page into this chapter (must belong to the target book; pass 0 to move out of any chapter)"),
           priority: z.coerce.number().int().min(0).optional().describe("Optional: Sort order (non-negative integer, lower sorts first)"),
           tags: z.array(z.object({
             name: z.string(),
@@ -968,7 +968,7 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
           name: z.string().describe("Shelf name"),
           description: z.string().optional().describe("Shelf description"),
           description_html: descriptionHtmlSchema,
-          books: z.array(z.coerce.number()).optional().describe("Array of book IDs to add to the shelf"),
+          books: z.array(z.coerce.number().int().min(1)).optional().describe("Array of book IDs to add to the shelf"),
           tags: z.array(z.object({
             name: z.string(),
             value: z.string()
@@ -994,11 +994,11 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
       {
         description: "Update an existing book shelf",
         inputSchema: {
-          id: z.coerce.number().min(1),
+          id: z.coerce.number().int().min(1),
           name: z.string().optional().describe("New shelf name"),
           description: z.string().optional().describe("New shelf description"),
           description_html: descriptionHtmlSchema,
-          books: z.array(z.coerce.number()).optional().describe("Array of book IDs"),
+          books: z.array(z.coerce.number().int().min(1)).optional().describe("Array of book IDs"),
           tags: z.array(z.object({
             name: z.string(),
             value: z.string()
@@ -1024,7 +1024,7 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
       {
         description: "Delete a book shelf (collection)",
         inputSchema: {
-          id: z.coerce.number().min(1)
+          id: z.coerce.number().int().min(1)
         }
       },
       async (args) => {
@@ -1041,7 +1041,7 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
         description: "Create a new link attachment to a page",
         inputSchema: {
           name: z.string().describe("Attachment name"),
-          uploaded_to: z.coerce.number().min(1).describe("Page ID where attachment will be attached"),
+          uploaded_to: z.coerce.number().int().min(1).describe("Page ID where attachment will be attached"),
           link: z.string().describe("URL for link attachment")
         }
       },
@@ -1062,10 +1062,10 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
       {
         description: "Update an existing attachment",
         inputSchema: {
-          id: z.coerce.number().min(1),
+          id: z.coerce.number().int().min(1),
           name: z.string().optional().describe("New attachment name"),
           link: z.string().optional().describe("New URL for link attachment"),
-          uploaded_to: z.coerce.number().optional().describe("Move attachment to different page")
+          uploaded_to: z.coerce.number().int().min(1).optional().describe("Move attachment to different page")
         }
       },
       async (args) => {
@@ -1085,7 +1085,7 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
       {
         description: "Delete an attachment",
         inputSchema: {
-          id: z.coerce.number().min(1)
+          id: z.coerce.number().int().min(1)
         }
       },
       async (args) => {
@@ -1101,7 +1101,7 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
       {
         description: "Delete a book. Goes to the recycle bin and can be restored from there.",
         inputSchema: {
-          id: z.coerce.number().min(1)
+          id: z.coerce.number().int().min(1)
         }
       },
       async (args) => {
@@ -1117,7 +1117,7 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
       {
         description: "Delete a chapter. Goes to the recycle bin and can be restored from there.",
         inputSchema: {
-          id: z.coerce.number().min(1)
+          id: z.coerce.number().int().min(1)
         }
       },
       async (args) => {
@@ -1133,7 +1133,7 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
       {
         description: "Delete a page. Goes to the recycle bin and can be restored from there.",
         inputSchema: {
-          id: z.coerce.number().min(1)
+          id: z.coerce.number().int().min(1)
         }
       },
       async (args) => {
@@ -1149,9 +1149,9 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
       {
         description: "Add a comment to a page. Pass parent_id to reply to an existing comment. Requires BookStack v25.11+.",
         inputSchema: {
-          page_id: z.coerce.number().min(1).describe("Page ID to comment on"),
+          page_id: z.coerce.number().int().min(1).describe("Page ID to comment on"),
           html: z.string().describe("Comment HTML body"),
-          parent_id: z.coerce.number().optional().describe("Optional: parent comment ID for threaded replies"),
+          parent_id: z.coerce.number().int().min(1).optional().describe("Optional: parent comment ID for threaded replies"),
           content_ref: z.string().optional().describe("Optional: anchor/selection reference within the page")
         }
       },
@@ -1173,7 +1173,7 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
       {
         description: "Edit a comment's body or archive/unarchive it. Requires BookStack v25.11+.",
         inputSchema: {
-          id: z.coerce.number().min(1),
+          id: z.coerce.number().int().min(1),
           html: z.string().optional().describe("Optional: new HTML body"),
           archived: z.boolean().optional().describe("Optional: archive (true) or unarchive (false) the comment")
         }
@@ -1194,7 +1194,7 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
       {
         description: "Delete a comment. Requires BookStack v25.11+.",
         inputSchema: {
-          id: z.coerce.number().min(1)
+          id: z.coerce.number().int().min(1)
         }
       },
       async (args) => {
@@ -1226,7 +1226,7 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
       {
         description: "Restore a deleted item from the recycle bin. Use the deletion ID from get_recycle_bin (not the original entity ID). Requires admin permissions.",
         inputSchema: {
-          deletion_id: z.coerce.number().min(1)
+          deletion_id: z.coerce.number().int().min(1)
         }
       },
       async (args) => {
@@ -1242,7 +1242,7 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
       {
         description: "PERMANENTLY destroys a deleted item — this cannot be undone. Use the deletion ID from get_recycle_bin. Requires admin permissions.",
         inputSchema: {
-          deletion_id: z.coerce.number().min(1)
+          deletion_id: z.coerce.number().int().min(1)
         }
       },
       async (args) => {

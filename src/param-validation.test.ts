@@ -9,13 +9,20 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 // request reaches BookStack. One server process serves every case.
 test('tool arguments are checked before they reach BookStack', async (t) => {
   const requests: string[] = [];
+  /** Method, path and JSON body of each request that was not a GET. */
+  const writes: Array<{ method: string; url: string; body: unknown }> = [];
   const api = createServer((req, res) => {
     requests.push(req.url!);
-    res.setHeader('Content-Type', 'application/json');
-    const id = /\/(\d+)(?:\?|$)/.exec(req.url!)?.[1];
-    res.end(JSON.stringify(id
-      ? { id: Number(id), book_id: 1, slug: `item-${id}`, name: `Item ${id}`, markdown: 'Body', html: '<p>Body</p>' }
-      : { data: [], total: 0 }));
+    let body = '';
+    req.on('data', chunk => { body += chunk; });
+    req.on('end', () => {
+      if (req.method !== 'GET') writes.push({ method: req.method!, url: req.url!, body: body ? JSON.parse(body) : undefined });
+      res.setHeader('Content-Type', 'application/json');
+      const id = /\/(\d+)(?:\?|$)/.exec(req.url!)?.[1];
+      res.end(JSON.stringify(id
+        ? { id: Number(id), book_id: 1, slug: `item-${id}`, name: `Item ${id}`, markdown: 'Body', html: '<p>Body</p>' }
+        : { data: [], total: 0 }));
+    });
   });
   await new Promise<void>(resolve => api.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${(api.address() as any).port}`;
@@ -24,14 +31,16 @@ test('tool arguments are checked before they reach BookStack', async (t) => {
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: ['--import', 'tsx', fileURLToPath(new URL('./index.ts', import.meta.url))],
-    env: { ...env, MCP_TRANSPORT: 'stdio', MCP_OAUTH_ENABLE: 'false', BOOKSTACK_BASE_URL: base, BOOKSTACK_TOKEN_ID: 't', BOOKSTACK_TOKEN_SECRET: 't' },
+    env: { ...env, MCP_TRANSPORT: 'stdio', MCP_OAUTH_ENABLE: 'false', BOOKSTACK_BASE_URL: base, BOOKSTACK_TOKEN_ID: 't', BOOKSTACK_TOKEN_SECRET: 't',
+      BOOKSTACK_ENABLE_WRITE: 'true' },
     stderr: 'pipe'
   });
   /** The BookStack requests one tool call made. */
   const call = async (name: string, args: Record<string, unknown>) => {
     requests.length = 0;
+    writes.length = 0;
     const result = await client.callTool({ name, arguments: args });
-    return { result, requests: [...requests] };
+    return { result, requests: [...requests], writes: [...writes] };
   };
   try {
     await client.connect(transport);
@@ -153,6 +162,59 @@ test('tool arguments are checked before they reach BookStack', async (t) => {
       const { result, requests: sent } = await call('search_content', { query: 'runbook {!is_template}' });
       assert.notEqual(result.isError, true, JSON.stringify(result));
       assert.equal(new URL(sent[0], base).searchParams.get('query'), 'runbook {!is_template}');
+    });
+
+    // BookStack reads a route ID with intval(), so update_book with id 2.5 would update
+    // book 2. Write-tool IDs are whole numbers from 1, checked before any request.
+    await t.test('fractional or out-of-range write-tool IDs are refused', async () => {
+      const invalid: Array<[string, Record<string, unknown>]> = [];
+      for (const id of [0, -1, 1.5, '2.5']) {
+        for (const name of ['update_book', 'delete_book', 'update_chapter', 'delete_chapter', 'update_page',
+          'delete_page', 'update_shelf', 'delete_shelf', 'update_attachment', 'delete_attachment',
+          'update_comment', 'delete_comment']) {
+          invalid.push([name, { id }]);
+        }
+        invalid.push(
+          ['restore_deleted', { deletion_id: id }],
+          ['permanently_delete', { deletion_id: id }],
+          ['create_chapter', { book_id: id, name: 'Chapter' }],
+          ['update_chapter', { id: 1, book_id: id }],
+          ['create_page', { book_id: id, name: 'Page', markdown: 'Body' }],
+          ['create_page', { book_id: 1, chapter_id: id, name: 'Page', markdown: 'Body' }],
+          ['update_page', { id: 1, book_id: id }],
+          ['create_shelf', { name: 'Shelf', books: [1, id] }],
+          ['update_shelf', { id: 1, books: [id] }],
+          ['create_attachment', { name: 'Link', uploaded_to: id, link: 'https://example.com/' }],
+          ['update_attachment', { id: 1, uploaded_to: id }],
+          ['create_comment', { page_id: id, html: '<p>Note</p>' }],
+          ['create_comment', { page_id: 1, html: '<p>Note</p>', parent_id: id }]
+        );
+      }
+      // update_page's chapter_id takes 0 (out of any chapter), but no other non-ID.
+      for (const chapter_id of [-1, 1.5, '2.5']) invalid.push(['update_page', { id: 1, chapter_id }]);
+      for (const [name, args] of invalid) {
+        const { result, requests: sent } = await call(name, args);
+        assert.equal(result.isError, true, `${name} ${JSON.stringify(args)} must be refused`);
+        assert.deepEqual(sent, [], `${name} ${JSON.stringify(args)} must not call BookStack`);
+      }
+    });
+
+    await t.test('valid write-tool IDs are passed on unchanged', async () => {
+      let { result, writes: sent } = await call('update_page', { id: '3', book_id: '2', chapter_id: 0, include_content: false });
+      assert.notEqual(result.isError, true, JSON.stringify(result));
+      assert.deepEqual(sent, [{ method: 'PUT', url: '/api/pages/3', body: { book_id: 2, chapter_id: 0 } }]);
+
+      ({ result, writes: sent } = await call('create_page', { book_id: 2, chapter_id: '4', name: 'Page', markdown: 'Body', include_content: false }));
+      assert.notEqual(result.isError, true, JSON.stringify(result));
+      assert.deepEqual(sent, [{ method: 'POST', url: '/api/pages', body: { name: 'Page', book_id: 2, chapter_id: 4, markdown: 'Body' } }]);
+
+      ({ result, writes: sent } = await call('update_shelf', { id: 5, books: ['1', 2] }));
+      assert.notEqual(result.isError, true, JSON.stringify(result));
+      assert.deepEqual(sent, [{ method: 'PUT', url: '/api/shelves/5', body: { books: [1, 2] } }]);
+
+      ({ result, writes: sent } = await call('delete_page', { id: '7' }));
+      assert.notEqual(result.isError, true, JSON.stringify(result));
+      assert.deepEqual(sent, [{ method: 'DELETE', url: '/api/pages/7', body: undefined }]);
     });
   } finally {
     await client.close();
