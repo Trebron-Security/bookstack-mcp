@@ -1218,7 +1218,10 @@ export class BookStackClient {
     }
 
     // Threshold as a UTC calendar date (YYYY-MM-DD), computed entirely in UTC so
-    // it does not shift a day with the MCP server's local timezone.
+    // it does not shift a day with the MCP server's local timezone. BookStack
+    // compares the bare date with its stored update times as they are, which are
+    // in its own time zone (APP_TIMEZONE, UTC by default), so the window starts
+    // at midnight there.
     const dateFilter = new Date(Date.now() - days * DAY_MS).toISOString().slice(0, 10);
 
     // Use each type's listing endpoint, not `/search`: a filter-only search has

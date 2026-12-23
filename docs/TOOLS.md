@@ -44,7 +44,7 @@ These 24 tools are registered in read-only mode. BookStack permissions can still
 
 Most list tools default to `offset: 0`, `count: 50`, with count capped at 500 where specified by the schema. `sort` and `filter` use the underlying BookStack API syntax; check your instance's `/api/docs` for supported fields.
 
-`get_recent_changes` takes whole numbers: `days` from 1 to 3650 (default 30) and `limit` from 1 to 100 (default 20). It returns the `limit` most recently updated items, newest first, from everything updated on or after `date_threshold` (the UTC date `days` ago), plus `total`, the number of matches in that window. With `type: "all"`, results cover pages, chapters, books and shelves (`type: "bookshelf"`), and `totals` gives the count per type. It reads BookStack's list endpoints sorted by `updated_at`, so the items are always the newest and each call costs one API request per type (four for `all`), plus the cached `/books` lookup that page and chapter URLs share with other tools. Items carry list fields and `url`, not tags or content; draft pages appear only to the API account that owns them.
+`get_recent_changes` takes whole numbers: `days` from 1 to 3650 (default 30) and `limit` from 1 to 100 (default 20). It returns the `limit` most recently updated items, newest first, from everything updated on or after `date_threshold`, plus `total`, the number of matches in that window. `date_threshold` is the date `days` ago, taken from the current UTC time. BookStack compares that date with its stored update times in its own time zone, its `APP_TIMEZONE` setting (UTC by default), so the window starts at midnight there. With `type: "all"`, results cover pages, chapters, books and shelves (`type: "bookshelf"`), and `totals` gives the count per type. It reads BookStack's list endpoints sorted by `updated_at`, so the items are always the newest and each call costs one API request per type (four for `all`), plus the cached `/books` lookup that page and chapter URLs share with other tools. Items carry list fields and `url`, not tags or content; draft pages appear only to the API account that owns them.
 
 ## Write tools
 
@@ -235,6 +235,6 @@ Both templates provide ID completion through search. They use the same BookStack
 | `answer_from_wiki` | `question` | Search, read, answer with citations |
 | `find_pages` | `topic` | Ranked search results with previews and URLs |
 | `summarize_book` | `book` (name or ID) | Structured book summary with source links |
-| `recent_changes` | Optional `days` (string, default `"30"`) | Summarize recent updates |
+| `recent_changes` | Optional `days` (string, a whole number from 1 to 3650, default `"30"`) | Summarize recent updates |
 
 Prompts return instructions for the assistant; they do not independently fetch all the content or enable writes. Resource and prompt menus depend on the client.

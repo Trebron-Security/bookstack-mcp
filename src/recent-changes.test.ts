@@ -101,6 +101,16 @@ test('get_recent_changes validates its numbers and returns the newest items from
       assert.equal(requests.length, 0, 'invalid arguments must not reach BookStack');
     });
 
+    await t.test('states the accepted ranges in the tool and prompt argument descriptions', async () => {
+      const tool = (await client.listTools()).tools.find(tool => tool.name === 'get_recent_changes')!;
+      const props = tool.inputSchema.properties as any;
+      assert.match(props.limit.description, /whole number from 1 to 100 \(default 20\)/);
+      assert.match(props.days.description, /whole number from 1 to 3650 \(default 30\)/);
+      const prompt = (await client.listPrompts()).prompts.find(prompt => prompt.name === 'recent_changes')!;
+      const days = prompt.arguments?.find(argument => argument.name === 'days');
+      assert.match(days?.description ?? '', /whole number from 1 to 3650 \(default 30\)/);
+    });
+
     await t.test('sends one sorted, date-filtered listing request per type and never searches', async () => {
       for (const [args, days, count, paths] of [
         [{}, 30, '20', ['/api/books', '/api/chapters', '/api/pages', '/api/shelves']],

@@ -5,6 +5,7 @@
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { RECENT_CHANGES_MAX_DAYS } from "./bookstack-client.js";
 
 // Small helper: a prompt handler returns a single user message.
 function userMessage(text: string) {
@@ -72,7 +73,7 @@ export function registerPrompts(server: McpServer): void {
       title: "What changed recently",
       description: "Summarize recently created or updated wiki content.",
       argsSchema: {
-        days: z.string().optional().describe("How many days back to look (default 30)")
+        days: z.string().optional().describe(`How many days back to look: a whole number from 1 to ${RECENT_CHANGES_MAX_DAYS} (default 30)`)
       }
     },
     async ({ days }) =>
