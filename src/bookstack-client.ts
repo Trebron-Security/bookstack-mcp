@@ -22,6 +22,10 @@ import { PublicError, logSafeError, safeError } from './util/safe-errors.js';
 // filterCreatedBy. The name is everything before the first ':' (FilterSearchOption).
 // There is no '!' negation: {!created_by:X} names no handler, so BookStack ignores it
 // and the search runs unfiltered whatever X is.
+//
+// A filter read here holds no '{', so a long run of unclosed '{' is read in time in step
+// with its length rather than its square. BookStack reads '{a {created_by:5}' as one
+// filter it ignores; refusing it here only refuses a filter that does nothing.
 const USER_FILTERS = new Map([
   ['createdby', 'created_by'],
   ['updatedby', 'updated_by'],
@@ -29,7 +33,7 @@ const USER_FILTERS = new Map([
 ]);
 
 function validateUserIdFilters(query: string): void {
-  for (const match of query.matchAll(/-?\{([^}:\n]*)(?::([^}\n]*))?\}/g)) {
+  for (const match of query.matchAll(/-?\{([^{}:\n]*)(?::([^{}\n]*))?\}/g)) {
     const [filter, name, value] = match;
     const bang = /^\s*!/.test(name);
     const canonical = USER_FILTERS.get(name.replace(/^\s*!/, '').replace(/[-_\s]/g, '').toLowerCase());

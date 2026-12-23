@@ -164,6 +164,20 @@ test('tool arguments are checked before they reach BookStack', async (t) => {
       assert.equal(new URL(sent[0], base).searchParams.get('query'), 'runbook {!is_template}');
     });
 
+    // A long run of '{' with no '}' after it holds no filter. Looking for one at every '{'
+    // must not read the rest of the query each time, which would take seconds here.
+    await t.test('author filters are read in time in step with the query length', async () => {
+      const started = performance.now();
+      await call('search_content', { query: `runbook ${'{'.repeat(100_000)}` });
+      const elapsed = performance.now() - started;
+      assert.ok(elapsed < 2000, `took ${Math.round(elapsed)} ms`);
+      // A filter after such a run is still found. BookStack's filters do not span a line
+      // break, so it applies this one too.
+      const { result, requests: sent } = await call('search_content', { query: `${'{'.repeat(1000)}\n{created_by:5}` });
+      assert.equal(result.isError, true, JSON.stringify(result));
+      assert.deepEqual(sent, []);
+    });
+
     // BookStack reads a route ID with intval(), so update_book with id 2.5 would update
     // book 2. Write-tool IDs are whole numbers from 1, checked before any request.
     await t.test('fractional or out-of-range write-tool IDs are refused', async () => {
