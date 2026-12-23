@@ -1150,6 +1150,10 @@ export class BookStackClient {
     
     // For text formats, fetch the content via API
     const response = await this.client.get(`/books/${id}/export/${format}`);
+    // Refused as for a page: BookStack's export always holds at least the book's name.
+    if (!response.data) {
+      throw new PublicError(`Empty ${format} content returned from BookStack API`);
+    }
     return response.data;
   }
 
@@ -1181,6 +1185,10 @@ export class BookStackClient {
     
     // For text formats, fetch the content via API
     const response = await this.client.get(`/chapters/${id}/export/${format}`);
+    // Refused as for a page: BookStack's export always holds at least the chapter's name.
+    if (!response.data) {
+      throw new PublicError(`Empty ${format} content returned from BookStack API`);
+    }
     return response.data;
   }
 
