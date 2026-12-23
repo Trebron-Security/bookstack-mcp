@@ -6,11 +6,12 @@ import { Semaphore } from './semaphore.js';
 
 const config = { timeout: 30000, headers: {} } as any;
 
-// The request deadline runs on the global setTimeout, so the deadline tests use
-// node:test's mock timers: the budget ends only on tick(), after the step it must
-// interrupt, however busy the host is. Backoff waits use node:timers/promises, which
-// the mock does not reach through rate-limit.ts's named import, so they stay real.
-const mockDeadline = (t: TestContext) => t.mock.timers.enable({ apis: ['setTimeout'] });
+// The request deadline runs on the global setTimeout, and the budget left before a
+// retry is read from Date.now(), so the deadline tests mock both with node:test's
+// mock timers: the budget ends only on tick(), after the step it must interrupt,
+// however busy the host is. Backoff waits use node:timers/promises, which the mock
+// does not reach through rate-limit.ts's named import, so they stay real.
+const mockDeadline = (t: TestContext) => t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
 /** Waits, without the mocked setTimeout, until `check` holds. */
 async function until(check: () => boolean, what: string) {
   const deadline = performance.now() + 30_000;
