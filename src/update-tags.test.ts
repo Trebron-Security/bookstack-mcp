@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { BookStackClient, mergeTags, MAX_TAG_LENGTH } from './bookstack-client.js';
+import { BookStackClient, mergeTags, MAX_TAG_LENGTH, trimAsBookStack } from './bookstack-client.js';
 
 const tag = (name: string, value = '') => ({ name, value });
 
@@ -67,6 +67,19 @@ test('mergeTags refuses empty requests, blank names and oversized lists', () => 
   assert.throws(() => mergeTags([], { add: Array.from({ length: 101 }, (_, i) => ({ name: `t${i}` })) }), /at most 100/);
 });
 
+test('mergeTags refuses additions named "0", which BookStack drops', () => {
+  // TagRepo keeps a tag only if PHP's boolval() of the trimmed name is true, and boolval('0') is false.
+  for (const name of ['0', ' 0 ', '\u200b0\0']) {
+    assert.throws(() => mergeTags([tag('Keep')], { add: [{ name: 'ok' }, { name, value: 'x' }] }),
+      /add\[1\]\.name must not be "0" once trimmed; BookStack would drop the tag without an error\./, JSON.stringify(name));
+  }
+  // Other names that start with or look like 0 are kept, and so is a value of "0".
+  assert.deepEqual(mergeTags([], { add: [{ name: '00' }, { name: '0.0' }, { name: '-0' }, { name: 'Count', value: '0' }] }).tags,
+    [tag('00'), tag('0.0'), tag('-0'), tag('Count', '0')]);
+  // A removal is only compared with stored tags, and no stored tag can be named "0".
+  assert.deepEqual(mergeTags([tag('Keep')], { remove: [{ name: '0' }] }).notFound, [{ name: '0' }]);
+});
+
 test('mergeTags refuses additions longer than BookStack stores, so a repeat cannot add a cut copy', () => {
   assert.equal(MAX_TAG_LENGTH, 191);
   const long = `https://example.com/${'a'.repeat(230)}`;
@@ -93,7 +106,7 @@ test('mergeTags refuses additions longer than BookStack stores, so a repeat cann
   assert.deepEqual(mergeTags([tag('Keep')], { remove: [{ name: 'n'.repeat(300) }] }).notFound, [{ name: 'n'.repeat(300) }]);
 });
 
-test('create and update tools refuse full tag lists BookStack would save cut short', async () => {
+test('create and update tools refuse full tag lists BookStack would save cut short or drop tags from', async () => {
   const saves: { method: string; path: string; body: any }[] = [];
   const api = createServer(async (req, res) => {
     res.setHeader('Content-Type', 'application/json');
@@ -131,12 +144,19 @@ test('create and update tools refuse full tag lists BookStack would save cut sho
       await assert.rejects(write([tag(` ${'n'.repeat(192)} `, 'x')]), /tags\[0\]\.name is longer than 191 characters/, tool);
       // MySQL counts characters, so 192 emoji are refused although 191 fit.
       await assert.rejects(write([tag('Mood', '\u{1F600}'.repeat(192))]), /tags\[0\]\.value is longer/, tool);
+      // BookStack drops a tag whose trimmed name is empty or "0", and saves the rest.
+      await assert.rejects(write([tag('Keep'), tag('\u200b0 ', 'x')]),
+        /tags\[1\]\.name must not be "0" once trimmed; BookStack would drop the tag without an error\.$/, tool);
+      await assert.rejects(write([tag('Keep'), tag('\u00a0\0', 'x')]),
+        /tags\[1\]\.name must not be blank; BookStack would drop the tag without an error\.$/, tool);
+      await assert.rejects(write([tag('', 'x')]), /tags\[0\]\.name must not be blank/, tool);
     }
     assert.deepEqual(saves, [], 'a refused list must not reach BookStack');
 
-    // The longest stored length, measured after trimming and in code points, is sent as given.
+    // The longest stored length, measured after trimming and in code points, is sent as given,
+    // and so are names that only look like 0 and a value of "0".
     const fits = [tag('n'.repeat(191), `  ${'v'.repeat(191)}  `), tag('Mood', '\u{1F600}'.repeat(191)),
-      tag('Source', `\u00a0${'v'.repeat(191)}\u200b`)];
+      tag('Source', `\u00a0${'v'.repeat(191)}\u200b`), tag('00'), tag('Count', '0')];
     for (const [tool, write] of Object.entries(writes)) {
       await write(fits);
       assert.deepEqual(saves.at(-1)?.body.tags, fits, tool);
@@ -148,10 +168,12 @@ test('create and update tools refuse full tag lists BookStack would save cut sho
 });
 
 // A mock BookStack that follows the API's update semantics: a PUT changes only the
-// fields it sends; tags replace the whole list (trimmed, blank names dropped, in
-// order); a shelf's books change only when books is sent; a page update without
-// html or markdown keeps its content and increments revision_count.
+// fields it sends; tags replace the whole list, in order, with names and values
+// trimmed as BookStack trims them and any tag whose trimmed name is empty or "0"
+// dropped, as TagRepo drops it; a shelf's books change only when books is sent; a
+// page update without html or markdown keeps its content and increments revision_count.
 type Entity = Record<string, any>;
+const keptByBookStack = (name: string) => name !== '' && name !== '0';
 const PLURALS: Record<string, string> = { pages: 'page', books: 'book', chapters: 'chapter', shelves: 'shelf' };
 
 function seed(): Record<string, Entity> {
@@ -246,8 +268,9 @@ test('update_tags merges tags and saves only the tag list, through MCP', async (
       if (key === 'tags') {
         const column = path === '/api/books/11' ? 5 : Infinity;
         entity.tags = (value as any[])
-          .filter(t => String(t.name).trim())
-          .map((t, order) => ({ name: String(t.name).trim(), value: String(t.value ?? '').trim().slice(0, column), order }));
+          .map(t => ({ name: trimAsBookStack(String(t.name)), value: trimAsBookStack(String(t.value ?? '')).slice(0, column) }))
+          .filter(t => keptByBookStack(t.name))
+          .map((t, order) => ({ ...t, order }));
       } else {
         entity[key] = value;
       }
@@ -402,6 +425,26 @@ test('update_tags merges tags and saves only the tag list, through MCP', async (
       await fails({ type: 'page', id: 1, add: Array.from({ length: 101 }, (_, i) => ({ name: `t${i}` })) }, / at add/);
       await fails({ type: 'page', id: 1, add: [{ name: 'Source', value: 'v'.repeat(192) }] }, /add\[0\]\.value is longer than 191 characters/);
       await fails({ type: 'book', id: 2, add: [{ name: 'n'.repeat(192) }] }, /add\[0\]\.name is longer than 191 characters/);
+      await fails({ type: 'chapter', id: 5, add: [{ name: 'Keep' }, { name: ' 0', value: 'x' }] }, /add\[1\]\.name must not be "0" once trimmed/);
+    });
+
+    await t.test('a full tag list with a tag BookStack would drop is refused', async () => {
+      for (const [name, message] of [['0', /tags\[1\]\.name must not be "0" once trimmed/], ['\u200b', /tags\[1\]\.name must not be blank/]] as const) {
+        const before = writes.length;
+        const result = await client.callTool({ name: 'update_chapter', arguments: { id: 5, tags: [tag('Keep'), tag(name, 'x')] } });
+        assert.equal(result.isError, true, JSON.stringify(result));
+        assert.match((result.content as any[])[0].text, message);
+        assert.equal(writes.length, before, 'a refused list must not write');
+      }
+    });
+
+    await t.test('update_tags matches tags a full-list save stored trimmed', async () => {
+      // BookStack stores the name without the zero-width space, so the addition is already there.
+      const replaced = await client.callTool({ name: 'update_chapter', arguments: { id: 5, tags: [tag('Owner\u200b', '\u00adDocs')] } });
+      assert.notEqual(replaced.isError, true, JSON.stringify(replaced));
+      assert.deepEqual(plain('/api/chapters/5'), [tag('Owner', 'Docs')]);
+      const result = await ok({ type: 'chapter', id: 5, add: [{ name: 'Owner', value: 'Docs' }] });
+      assert.equal(result.changed, false);
     });
 
     await t.test('a full tag list with a value too long to store is refused with the same message', async () => {

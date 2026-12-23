@@ -262,6 +262,7 @@ To add or remove some tags and keep the rest, call `update_tags` with the item's
 - `remove` takes a `name` to remove that tag with any value, or a `name` and `value` to remove only that pair. Removals apply first. Each `add` is then appended after the existing tags unless a tag with the same name and value is already there. To change a value, remove the name and add it again, as above; the tag moves to the end of the list.
 - Omit `value` in `add` for a name-only tag. Names and values match exactly, including case, after trimming. BookStack trims white space, including non-breaking spaces, and invisible characters such as zero-width spaces from both ends when it saves. The server trims the same way before it compares or measures tags. Tags you don't name are kept as they are.
 - A name or value in `add` may be at most 191 characters after trimming, the column size BookStack creates. BookStack would cut a longer one short without an error, and the shortened tag would then never match a repeat of the call, so the server refuses it before saving anything. `remove` has no length limit.
+- BookStack drops a tag whose name is empty or `0` after trimming, and saves the rest of the list without an error. The server refuses such a name in `add` before saving anything.
 - The response is compact: `type`, `id`, `name`, `changed`, `before`, `after`, and `url`, plus `not_found` listing removals that matched no tag. If the change leaves the list as it was, nothing is saved and `changed` is `false`. If the tags BookStack reports as saved differ from the ones sent, `after` shows the saved ones and a `warning` says so.
 - Only the tags are sent. Page content and editor source, names, descriptions, locations, and a shelf's books are unchanged. As with any page update, BookStack increases the page's `revision_count`.
 - **Pages need BookStack v21.08 or later.** Earlier versions save a page update that has no `html` or `markdown` with empty content, and store no revision of that save, so a tag change wipes the page body; the previous content is only in its earlier revisions. On those versions, don't use `update_tags` or a tags-only `update_page` on pages; send the tags with the page's full source instead.
@@ -274,6 +275,8 @@ To replace the whole list instead, read the existing tags (for a book, `get_book
 ```
 
 Omitting `tags` preserves them; `tags: []` removes all. An empty `value` makes a name-only tag. Here and in the create tools, each tag name and value may be at most 191 characters after trimming; a longer one is refused before anything is saved, as BookStack would cut it short. Page tag-only updates need no `html` or `markdown` and preserve editor source on BookStack v21.08 or later (see above). Book, chapter, page, and shelf create/update tools support tags; retain every tag you intend to keep when supplying a replacement.
+
+Here and in the create tools, a `tags` list with a tag whose name is empty or `0` after trimming is refused before anything is saved, as BookStack would drop that tag without an error.
 
 ### Create, move, or reorder
 
