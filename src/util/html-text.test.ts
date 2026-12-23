@@ -68,3 +68,34 @@ test('reading a snippet takes time in step with its length', () => {
     assert.ok(elapsed < 1000, `${JSON.stringify(html.slice(0, 6))}... took ${Math.round(elapsed)} ms`);
   }
 });
+
+test('a cut never splits a character outside the Basic Multilingual Plane', () => {
+  const emoji = '\u{1F600}';
+  const loneSurrogate = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+  const snippets: string[] = [];
+  for (let n = 0; n < 4; n++) {
+    // Cut at the limit, with no space near, and at a space between emoji words.
+    snippets.push('x'.repeat(n) + emoji.repeat(150), 'x'.repeat(n) + `${emoji}${emoji} `.repeat(60));
+    // Cut ahead of a match near the end, and inside a match longer than the limit.
+    snippets.push(`${'x'.repeat(n)}${emoji.repeat(150)}<strong>vpn</strong>${emoji.repeat(n * 5)}`);
+    snippets.push(`${'x'.repeat(n)} <strong>${emoji.repeat(150)}</strong>`);
+  }
+  for (const html of snippets) {
+    for (let maxChars = 5; maxChars <= 205; maxChars += 1) {
+      const out = htmlSnippetToText(html, maxChars);
+      assert.doesNotMatch(out, loneSurrogate, `${JSON.stringify(html.slice(0, 12))}... cut to ${maxChars}`);
+    }
+  }
+});
+
+test('a cut next to an ellipsis already in the text is not marked twice', () => {
+  // The text kept ends with its own "..." or "\u2026".
+  assert.equal(htmlSnippetToText('alpha beta gamma... delta epsilon', 20), 'alpha beta gamma...');
+  assert.equal(htmlSnippetToText('alpha beta gamma\u2026 delta epsilon', 20), 'alpha beta gamma\u2026');
+  // BookStack puts " ..." where its preview skips text, so the text kept can start there.
+  const skipped = `${'x'.repeat(20)} ...then connect with the <strong>VPN</strong> client`;
+  assert.equal(htmlSnippetToText(skipped, 40), '...then connect with the VPN client');
+  assert.equal(htmlSnippetToText(skipped.replace('...', '\u2026'), 40), '\u2026then connect with the VPN client');
+  // Other punctuation at a cut is still followed by the mark.
+  assert.equal(htmlSnippetToText('alpha beta gamma. delta epsilon', 20), 'alpha beta gamma....');
+});
