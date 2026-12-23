@@ -842,6 +842,12 @@ async function startHttpServerOn(port, config, onStderr, stopped) {
   const base = `http://${LOOPBACK}:${port}`;
   // A new directory of its own: at startup the server removes staged files it finds there.
   const uploadDir = config.serverWrite ? await mkdtemp(join(tmpdir(), 'bookstack-mcp-smoke-')) : '';
+  // Interrupted since the last attempt stopped, or while this one's port and directory
+  // were chosen: start nothing.
+  if (stopSignal) {
+    if (uploadDir) await rm(uploadDir, { recursive: true, force: true }).catch(() => {});
+    return { base, uploads: false, error: 'interrupted', portTaken: false, stop: async () => {}, kill: () => {} };
+  }
   const child = spawn(process.execPath, ['--import', 'tsx', '--import', HTTP_SERVER_PRELOAD, join(root, 'src', 'index.ts')], {
     cwd: root,
     env: serverEnv(process.env, { transport: 'http', port, uploadDir }),
@@ -909,6 +915,9 @@ async function startHttpServerOn(port, config, onStderr, stopped) {
       : `it exited (${child.signalCode ?? child.exitCode ?? 'not started'}) before listening`));
     stopped.then(() => done('interrupted'));
   });
+  // Not listening yet, so it has served nothing: end it now rather than wait for it to
+  // start far enough to read the end of its stdin.
+  if (error === 'interrupted' && running()) child.kill('SIGKILL');
   return { base, uploads: Boolean(uploadDir), error, portTaken: error === PORT_TAKEN, stop, kill };
 }
 

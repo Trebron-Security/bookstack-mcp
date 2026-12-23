@@ -266,12 +266,14 @@ function cleanEnv() {
 }
 
 /**
- * Starts the script with only the given BookStack/MCP/SMOKE variables set. `signal`
- * delivers SIGINT or SIGTERM to its handlers and resolves once they have run.
+ * Starts the script with only the given BookStack/MCP/SMOKE variables set, and any
+ * `preloads` imported first. `signal` delivers SIGINT or SIGTERM to its handlers and
+ * resolves once they have run.
  */
-function startScript(vars: Record<string, string>) {
+function startScript(vars: Record<string, string>, preloads: string[] = []) {
   const env = cleanEnv();
-  const child = spawn(process.execPath, ['--import', SIGNAL_PRELOAD, script], {
+  const imports = [SIGNAL_PRELOAD, ...preloads].flatMap(url => ['--import', url]);
+  const child = spawn(process.execPath, [...imports, script], {
     cwd: repoRoot, env: { ...env, ...vars }, stdio: ['ignore', 'pipe', 'pipe', 'ipc']
   });
   let stdout = '';
@@ -644,6 +646,66 @@ test('the server\'s output when its port is already in use is recognised', { ski
   } finally {
     await new Promise(resolve => blocker.close(resolve));
   }
+});
+
+/**
+ * A preload for the script that reports each server start, and how that server ended, on
+ * stderr, and emits SIGINT during start-up as Ctrl+C would. With `firstPortTaken`, the
+ * first start is a stand-in that reports EADDRINUSE and exits; SIGINT comes just after
+ * the script sees that, while it stops that attempt and gets the next one ready.
+ * Otherwise SIGINT comes as soon as the server process exists, long before it can listen.
+ */
+function serverStartHook(firstPortTaken: boolean) {
+  const code = `
+    import cp from 'node:child_process';
+    import { syncBuiltinESMExports } from 'node:module';
+    const spawn = cp.spawn;
+    const sigint = () => process.emit('SIGINT', 'SIGINT');
+    let starts = 0;
+    cp.spawn = (command, args, options) => {
+      const n = ++starts;
+      process.stderr.write('[test] server start ' + n + '\\n');
+      if (${firstPortTaken} && n === 1) {
+        const child = spawn(command, ['-e', 'console.error("Error: listen EADDRINUSE"); process.exitCode = 1'], options);
+        child.once('close', () => setImmediate(sigint));
+        return child;
+      }
+      const child = spawn(command, args, options);
+      child.once('exit', (code, signal) => process.stderr.write('[test] server ' + n + ' ended by ' + (signal ?? 'exit code ' + code) + '\\n'));
+      if (!${firstPortTaken}) child.once('spawn', sigint);
+      return child;
+    };
+    syncBuiltinESMExports();`;
+  return `data:text/javascript,${encodeURIComponent(code)}`;
+}
+
+const interruptedHttpRun = { BOOKSTACK_BASE_URL: 'http://127.0.0.1:9', BOOKSTACK_TOKEN_ID: 'example-id',
+  BOOKSTACK_TOKEN_SECRET: SECRET, SMOKE_BOOK_ID: String(BOOK_ID), SMOKE_TRANSPORT: 'http' };
+
+test('SIGINT between HTTP port attempts starts no other server', { skip }, async () => {
+  const temp = await mkdtemp(join(tmpdir(), 'smoke-live-test-'));
+  try {
+    // With writes on, each attempt makes and removes an upload directory, so the script
+    // waits on the file system between attempts and SIGINT comes in that gap.
+    const run = await startScript({
+      ...interruptedHttpRun, BOOKSTACK_ENABLE_WRITE: 'true', TMPDIR: temp, TMP: temp, TEMP: temp
+    }, [serverStartHook(true)]).done;
+    assert.equal(run.code, 130, run.stdout + run.stderr);
+    assert.match(run.stdout, /Interrupted by SIGINT before the server was listening; nothing was read or written\./);
+    assert.deepEqual(run.stderr.match(/\[test\] server start \d+/g), ['[test] server start 1'], run.stderr);
+    assert.deepEqual((await readdir(temp)).filter(name => name.startsWith('bookstack-mcp-smoke-')), [],
+      'an upload directory was left behind');
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+});
+
+test('SIGINT before the HTTP server listens ends it at once', { skip }, async () => {
+  const run = await startScript(interruptedHttpRun, [serverStartHook(false)]).done;
+  assert.equal(run.code, 130, run.stdout + run.stderr);
+  assert.match(run.stdout, /Interrupted by SIGINT before the server was listening; nothing was read or written\./);
+  // Killed, not left to start far enough to read the end of its stdin and exit itself.
+  assert.match(run.stderr, /\[test\] server 1 ended by SIGKILL\n/, run.stderr);
 });
 
 test('a failed cleanup fails the run and names what was left; missing comments are skipped', { skip }, async () => {
