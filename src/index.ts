@@ -1585,6 +1585,19 @@ async function startHttp(config: AppConfig): Promise<void> {
     }
   });
 
+  // A port in use, or an address that cannot be bound, ends start-up with one line on
+  // stderr instead of an unhandled 'error' event and its stack trace. Once the server
+  // is listening, this handler is removed.
+  const onListenError = (error: NodeJS.ErrnoException) => {
+    const reason = error.code === 'EADDRINUSE'
+      ? 'the port is already in use (EADDRINUSE). Stop the other process or set MCP_HTTP_PORT to a free port.'
+      : error.message;
+    console.error(`BookStack MCP server could not listen on http://${host}:${port}: ${reason}`);
+    process.exit(1);
+  };
+  httpServer.once('error', onListenError);
+  httpServer.once('listening', () => httpServer.off('error', onListenError));
+
   httpServer.listen(port, host, () => {
     console.error(`BookStack MCP server listening on http://${host}:${port}`);
     console.error(`  Streamable HTTP: ${mcpPath}`);
