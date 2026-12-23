@@ -76,6 +76,14 @@ test('update_page chapter_id 0 moves the page to a book top level', async () => 
       { method: 'PUT', url: '/api/pages/1', body: { book_id: 12, chapter_id: 5 } }
     ]);
 
+    // Coerced, these would read as 0 and move the page; they are refused instead.
+    for (const chapterId of [null, '', ' ', false, []]) {
+      const refused = await update({ id: 1, name: 'renamed', chapter_id: chapterId });
+      assert.equal(refused.isError, true, `chapter_id ${JSON.stringify(chapterId)} is refused`);
+      assert.match(JSON.stringify(refused.content), /Expected a chapter ID, or 0 to move the page out of its chapter/);
+      assert.deepEqual(requests, [], `chapter_id ${JSON.stringify(chapterId)} sends nothing`);
+    }
+
     const unknownBook = await update({ id: 2, chapter_id: 0 });
     assert.equal(unknownBook.isError, true, 'a page read without a book_id is refused');
     assert.match(JSON.stringify(unknownBook.content), /Pass book_id with chapter_id 0/);
