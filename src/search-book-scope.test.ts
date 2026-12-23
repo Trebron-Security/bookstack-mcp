@@ -443,6 +443,34 @@ test('a book filter checks at most 500 results when BookStack pages each type se
   }
 });
 
+test('a book filter that checked every result BookStack counts is finished when BookStack pages each type separately', async () => {
+  // 250 pages and 250 chapters alternate in rank. BookStack before v25.11 counts 500, adding
+  // up the types, and its third page of 100 is full with the last 50 of each type.
+  const items = ranked(500, rank => rank === 499 ? 5 : 1, rank => rank % 2 ? 'chapter' : 'page');
+  const full = await mockSearch(items, { perType: true });
+  try {
+    const out = await full.client.searchContent('vpn', { bookId: 5 });
+    assert.deepEqual(ids(out), [500]);
+    assert.deepEqual(out.book_filter, { book_id: 5, scanned: 500 });
+    assert.deepEqual(full.pages(), ['1', '2', '3'].map(page => ({ count: '100', page })));
+    assert.deepEqual(full.refused, []);
+  } finally {
+    await close(full.server);
+  }
+
+  // 100 of each fill BookStack's first page and are every result it counts, so no second
+  // page is read.
+  const one = await mockSearch(ranked(200, rank => rank === 7 ? 5 : 1, rank => rank % 2 ? 'chapter' : 'page'), { perType: true });
+  try {
+    const out = await one.client.searchContent('vpn', { bookId: 5 });
+    assert.deepEqual(ids(out), [8]);
+    assert.deepEqual(out.book_filter, { book_id: 5, scanned: 200 });
+    assert.deepEqual(one.pages(), [{ count: '100', page: '1' }]);
+  } finally {
+    await close(one.server);
+  }
+});
+
 test('an overlong search query is refused before it is read or sent', async () => {
   const { server, client, requests } = await mockSearch(ranked(5, () => 5));
   try {

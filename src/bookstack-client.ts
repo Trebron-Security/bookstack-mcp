@@ -1012,7 +1012,11 @@ export class BookStackClient {
         scanned++;
         if (Number(result.book_id) === bookId) matches.push(result);
       }
-      if (checked.length === fresh.length && isLastSearchPage(results, page, SEARCH_PAGE_MAX, total)) {
+      // Before v25.11, BookStack's total adds up the matches of each type while a page holds
+      // up to 100 of each, so the last page can be full. Having checked as many results as
+      // BookStack counts also means the results ran out.
+      const checkedTotal = total !== undefined && scanned >= total;
+      if (checked.length === fresh.length && (checkedTotal || isLastSearchPage(results, page, SEARCH_PAGE_MAX, total))) {
         exhausted = true;
         break;
       }
