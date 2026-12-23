@@ -812,7 +812,7 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
             name: z.string(),
             value: z.string()
           }).strict()).optional().describe("Tags for the chapter"),
-          allow_duplicate: z.boolean().optional().describe("Defaults to false. Names match ignoring case and surrounding spaces. Set true to create a chapter even though the book already has one with the same name.")
+          allow_duplicate: z.boolean().optional().describe("Defaults to false. Names match ignoring case, surrounding spaces and Unicode normalization (NFC). Set true to create a chapter even though the book already has one with the same name.")
         }
       },
       async (args) => {
@@ -860,7 +860,7 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
     writeTool(
       "update_chapter",
       {
-        description: "Update an existing chapter. Pass book_id to move the chapter to a different book, or priority to reorder it within its book.",
+        description: "Update an existing chapter. Pass book_id to move the chapter to a different book, or priority to reorder it within its book. A new name is refused, returning the other chapter's id and url, when another chapter in the book already has it, unless allow_duplicate is true.",
         inputSchema: {
           id: z.coerce.number().min(1),
           name: z.string().optional().describe("New chapter name"),
@@ -868,6 +868,7 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
           description_html: descriptionHtmlSchema,
           book_id: z.coerce.number().min(1).optional().describe("Optional: Move chapter to this book"),
           priority: z.coerce.number().int().min(0).optional().describe("Optional: Reorder chapter within its book (non-negative integer, lower sorts first)"),
+          allow_duplicate: z.boolean().optional().describe("Defaults to false. Names match as in create_chapter. Set true to rename the chapter even though another chapter in the book has the name."),
           tags: z.array(z.object({
             name: z.string(),
             value: z.string()
@@ -882,7 +883,7 @@ function registerTools(server: McpServer, client: BookStackClient, config: BookS
           book_id: args.book_id,
           priority: args.priority,
           tags: args.tags as any
-        });
+        }, { allowDuplicate: args.allow_duplicate });
         return {
           content: [{ type: "text", text: JSON.stringify(chapter) }]
         };

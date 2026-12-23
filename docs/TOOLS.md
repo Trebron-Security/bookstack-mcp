@@ -53,7 +53,7 @@ These 25 tools appear only when [write-mode requirements](CONFIGURATION.md#crede
 | Tool | Purpose / important behavior |
 |---|---|
 | `create_book` / `update_book` / `delete_book` | Manage books; deletion goes to the recycle bin |
-| `create_chapter` / `update_chapter` / `delete_chapter` | Manage chapters, move via `book_id`, reorder via `priority`; create refuses a name the book already has unless `allow_duplicate: true` ([details](#create-a-chapter)) |
+| `create_chapter` / `update_chapter` / `delete_chapter` | Manage chapters, move via `book_id`, reorder via `priority`; create, and update when renaming, refuse a name the book already has unless `allow_duplicate: true` ([details](#create-a-chapter)) |
 | `create_page` / `update_page` / `delete_page` | Manage page source, location, order (`priority`), tags, and revision summary; create/update support optional short receipts (see below) |
 | `replace_in_page` | Replace one exact occurrence of text in a page's stored source, without resending the page |
 | `create_shelf` / `update_shelf` / `delete_shelf` | Manage shelf metadata and book membership |
@@ -301,7 +301,7 @@ BookStack v23.08+ applies `priority` on create. If the created page has another 
 
 ### Create a chapter
 
-BookStack lets one book hold several chapters with the same name, so a repeated or retried create can add a second chapter and split pages between the two. To prevent that, `create_chapter` lists the book's chapters first and refuses a name that is already in use, ignoring case and spaces at either end:
+BookStack lets one book hold several chapters with the same name, so a repeated or retried create can add a second chapter and split pages between the two. To prevent that, `create_chapter` lists the book's chapters first and refuses a name that is already in use. Names match ignoring case, spaces at either end, and how accented letters are encoded (both names are put in Unicode NFC before they are compared):
 
 ```json
 {"book_id": 12, "name": "Runbooks"}
@@ -311,8 +311,9 @@ If the book has a "Runbooks" chapter, the call fails, nothing is created, and th
 
 - The check sees only chapters the BookStack account can see. A chapter hidden from it by permissions is not found.
 - It reads up to 20 pages of the chapter list, 10,000 chapters at BookStack's default API page size. A book with more chapters than that is refused unless `allow_duplicate` is `true`. If the list can't be read, the error says so and nothing is created.
-- Creates in the same book through one server process run one at a time, so two parallel calls can't both pass the check. Another BookStack client creating the same name at the same moment can still make a duplicate.
-- `update_chapter` does not check names; renaming or moving a chapter can still give a book two chapters with one name.
+- Creates and renames in the same book through one server process run one at a time, so two parallel calls can't both pass the check. Another BookStack client using the same name at the same moment can still make a duplicate.
+
+`update_chapter` runs the same check when `name` changes the chapter's name. It compares the new name with the book's other chapters, or with the chapters of the book given in `book_id` when the chapter also moves. If one matches, or the check can't run, nothing is changed; a match's error gives that chapter's `id` and `url`. `"allow_duplicate": true` skips the check. Keeping the current name, or changing only its case or spacing, is not checked. Neither is a move without a new name, so moving a chapter can still give a book two chapters with one name.
 
 ## Upload a gallery image
 
