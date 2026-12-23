@@ -216,7 +216,8 @@ test('tool arguments are checked before they reach BookStack', async (t) => {
     await t.test('valid write-tool IDs are passed on unchanged', async () => {
       let { result, writes: sent } = await call('update_page', { id: '3', book_id: '2', chapter_id: 0, include_content: false });
       assert.notEqual(result.isError, true, JSON.stringify(result));
-      assert.deepEqual(sent, [{ method: 'PUT', url: '/api/pages/3', body: { book_id: 2, chapter_id: 0 } }]);
+      // chapter_id 0 is accepted and sent as a move to book_id's top level.
+      assert.deepEqual(sent, [{ method: 'PUT', url: '/api/pages/3', body: { book_id: 2 } }]);
 
       ({ result, writes: sent } = await call('create_page', { book_id: 2, chapter_id: '4', name: 'Page', markdown: 'Body', include_content: false }));
       assert.notEqual(result.isError, true, JSON.stringify(result));
