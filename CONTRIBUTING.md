@@ -17,7 +17,7 @@ python3 -m unittest discover -s scripts -p 'test_report_hol.py'
 node scripts/check-plugin.mjs
 ```
 
-`npm ci` uses the lockfile and runs the `prepare` build. The explicit build is still useful after editing source. Use `npm install` when deliberately changing dependencies and commit the lockfile with that change. Run `npm audit` when evaluating dependency security; do not apply `npm audit fix --force` without reviewing its compatibility impact.
+`npm ci` uses the lockfile and runs the `prepare` build. The explicit build is still useful after editing source. `npm run type-check` checks the source as the build does (`tsconfig.json`), then the tests too (`tsconfig.test.json`); the build leaves the tests out. Use `npm install` when deliberately changing dependencies and commit the lockfile with that change. Run `npm audit` when evaluating dependency security; do not apply `npm audit fix --force` without reviewing its compatibility impact.
 
 ### Run against a test wiki
 

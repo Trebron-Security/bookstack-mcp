@@ -9,7 +9,8 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 // Lost-update regressions from review of #92. Each page starts as "First. Second.",
 // replace_in_page changes "First." and another save changes the second sentence.
 // Neither save may be lost to the other.
-type Hook = (page: any, body: any) => Promise<{ status?: number; headers?: Record<string, string> } | void>;
+type PutOutcome = { status?: number; headers?: Record<string, string> };
+type Hook = (page: any, body: any) => Promise<PutOutcome | void>;
 
 test('replace_in_page does not overwrite saves made while it waits', async (t) => {
   const pages: Record<number, any> = {};
@@ -59,7 +60,8 @@ test('replace_in_page does not overwrite saves made while it waits', async (t) =
     for await (const chunk of req) raw += chunk;
     const body = JSON.parse(raw);
     inFlight++; maxInFlight = Math.max(maxInFlight, inFlight);
-    const outcome = (await putHooks[id]?.(pages[id], body)) ?? {};
+    // A hook that returns nothing leaves the save to succeed normally.
+    const outcome: PutOutcome = (await putHooks[id]?.(pages[id], body)) || {};
     const status = outcome.status ?? 200;
     puts.push({ id, body, status });
     if (status === 200) {
