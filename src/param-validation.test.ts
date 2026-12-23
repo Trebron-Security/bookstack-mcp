@@ -67,6 +67,8 @@ test('tool arguments are checked before they reach BookStack', async (t) => {
       }
       for (const name of ['get_page', 'get_revision', 'get_revision_changes']) {
         invalid.push([name, { id: 1, offset: 1.5 }], [name, { id: 1, offset: -1 }]);
+        // The character limit is a whole number from 1 to 200,000.
+        for (const limit of [2.5, '2.5', 0, 200_001]) invalid.push([name, { id: 1, limit }]);
       }
       for (const [name, args] of invalid) {
         const { result, requests: sent } = await call(name, args);
@@ -117,6 +119,8 @@ test('tool arguments are checked before they reach BookStack', async (t) => {
         // BookStack trims the value, so spaces around a numeric ID still miss every slug.
         ['search_content', 'runbook {created_by: 5}', '{created_by: 5}'],
         ['search_pages', 'runbook -{owned_by: 12 }', '-{owned_by: 12 }'],
+        // PHP's trim() removes NUL too.
+        ['search_content', 'runbook {created_by:5\0}', '{created_by:5\0}'],
         // BookStack finds the handler with Str::camel and method_exists, which ignore
         // case, '-', '_' and spaces in the name, so these still run the user filter.
         ['search_content', 'runbook {CREATED_BY:5}', '{CREATED_BY:5}'],
@@ -164,18 +168,88 @@ test('tool arguments are checked before they reach BookStack', async (t) => {
       assert.equal(new URL(sent[0], base).searchParams.get('query'), 'runbook {!is_template}');
     });
 
-    // A long run of '{' with no '}' after it holds no filter. Looking for one at every '{'
-    // must not read the rest of the query each time, which would take seconds here.
+    // BookStack skips an author filter with no value, and reads 'me' as the token's own
+    // user only when the value is exactly 'me'; a padded or upper-case 'me' is looked up
+    // as a slug. Either way the search would run unfiltered.
+    await t.test("author filters with no value or a padded 'me' are refused", async () => {
+      const refused: Array<[string, string, string, string]> = [
+        ['search_content', 'runbook {created_by}', '{created_by}', 'names no user'],
+        ['search_pages', 'runbook {updated_by:}', '{updated_by:}', 'names no user'],
+        ['search_content', 'runbook -{owned_by: }', '-{owned_by: }', 'names no user'],
+        ['search_content', 'runbook {created_by: me}', '{created_by: me}', "does not mean the token's own user"],
+        ['search_pages', 'runbook -{updated_by:me }', '-{updated_by:me }', "does not mean the token's own user"],
+        ['search_content', 'runbook {owned_by:ME}', '{owned_by:ME}', "does not mean the token's own user"],
+        // PHP's trim() removes NUL too, so these are an empty slug and the slug 'me'.
+        ['search_pages', 'runbook {created_by:\0}', '{created_by:\0}', 'names no user'],
+        ['search_content', 'runbook {updated_by:\0me}', '{updated_by:\0me}', "does not mean the token's own user"]
+      ];
+      for (const [name, searchQuery, filter, reason] of refused) {
+        const { result, requests: sent } = await call(name, { query: searchQuery });
+        assert.equal(result.isError, true, `${name} ${searchQuery} must be refused`);
+        const text = (result.content as any)[0].text as string;
+        assert.ok(text.includes(`Search filter ${filter} ${reason}`), text);
+        assert.deepEqual(sent, [], `${name} ${searchQuery} must not call BookStack`);
+      }
+
+      for (const searchQuery of ['runbook {created_by:me}', 'runbook -{owned_by:me}', 'runbook {updated_by:meg}']) {
+        const { result, requests: sent } = await call('search_content', { query: searchQuery });
+        assert.notEqual(result.isError, true, JSON.stringify(result));
+        assert.equal(new URL(sent[0], base).searchParams.get('query'), searchQuery);
+      }
+    });
+
+    // BookStack takes "exact phrases" out of the query first, then [tags], and only then
+    // reads {filters}, so a filter written inside a phrase or a tag is searched as text.
+    await t.test('author filters inside phrases and tags are left to BookStack', async () => {
+      for (const searchQuery of [
+        '"{created_by:5}"',
+        'runbook -"{created_by:5}"',
+        '"a \\"{owned_by:12}\\" b"',
+        // A phrase runs over a line break.
+        '"line one\n{created_by:5}"',
+        '[{created_by:5}]',
+        '[status={updated_by:7}] runbook'
+      ]) {
+        const { result, requests: sent } = await call('search_content', { query: searchQuery });
+        assert.notEqual(result.isError, true, `${JSON.stringify(searchQuery)}: ${JSON.stringify(result)}`);
+        assert.equal(new URL(sent[0], base).searchParams.get('query'), searchQuery);
+      }
+
+      for (const searchQuery of [
+        // No closing quote, so no phrase.
+        '"unclosed {created_by:5}',
+        // A backslash before a line break escapes nothing and ends the phrase unclosed.
+        '"a\\\n{created_by:5}"',
+        // A tag ends at the line break, so the filter after it applies.
+        '[a\n{created_by:5}]',
+        '[a] {created_by:5}'
+      ]) {
+        const { result, requests: sent } = await call('search_content', { query: searchQuery });
+        assert.equal(result.isError, true, `${JSON.stringify(searchQuery)} must be refused`);
+        const text = (result.content as any)[0].text as string;
+        assert.ok(text.includes("Search filter {created_by:5} takes a user slug or 'me'"), text);
+        assert.deepEqual(sent, []);
+      }
+    });
+
+    // A long run of '{', '[' or escaped '"' with nothing closing it holds no filter.
+    // Looking for one at every opening character must not read the rest of the query each
+    // time, which would take seconds here.
     await t.test('author filters are read in time in step with the query length', async () => {
-      const started = performance.now();
-      await call('search_content', { query: `runbook ${'{'.repeat(100_000)}` });
-      const elapsed = performance.now() - started;
-      assert.ok(elapsed < 2000, `took ${Math.round(elapsed)} ms`);
-      // A filter after such a run is still found. BookStack's filters do not span a line
-      // break, so it applies this one too.
-      const { result, requests: sent } = await call('search_content', { query: `${'{'.repeat(1000)}\n{created_by:5}` });
-      assert.equal(result.isError, true, JSON.stringify(result));
-      assert.deepEqual(sent, []);
+      for (const run of ['{'.repeat(150_000), '['.repeat(150_000), '\\"'.repeat(75_000)]) {
+        const started = performance.now();
+        await call('search_content', { query: `runbook ${run}` });
+        const elapsed = performance.now() - started;
+        assert.ok(elapsed < 2000, `${run.slice(0, 2)}: took ${Math.round(elapsed)} ms`);
+      }
+      // A filter after such a run is still found. BookStack's filters and tags do not span
+      // a line break, so it applies these, and a phrase with no closing quote is no phrase.
+      for (const searchQuery of [`${'{'.repeat(1000)}\n{created_by:5}`, `${'['.repeat(1000)}\n{created_by:5}`,
+        `${'\\"'.repeat(1000)} {created_by:5}`]) {
+        const { result, requests: sent } = await call('search_content', { query: searchQuery });
+        assert.equal(result.isError, true, JSON.stringify(result));
+        assert.deepEqual(sent, []);
+      }
     });
 
     // BookStack reads a route ID with intval(), so update_book with id 2.5 would update

@@ -16,6 +16,11 @@ import { PublicError, logSafeError, safeError, safeErrorDetails } from './util/s
 // find_users for the slug. BookStack's negated form, -{created_by:X}, looks the user up
 // the same way and is skipped the same way, so it gets the same check, quoted as written.
 // BookStack trims the value before the lookup, so {created_by: 5} is checked as 5.
+// PHP's trim() removes NUL as well as white space, so the checks below read both as
+// padding. It compares the value with 'me' before trimming it, though, and exactly, so
+// {created_by: me} and {created_by:ME} look 'me' up as a user slug instead of meaning the
+// token's own user. With no value, {created_by} or {created_by:}, it looks up the empty
+// slug and finds no one. Both forms are refused too.
 //
 // SearchRunner finds a filter's handler with Str::camel('filter_' . name) and
 // method_exists, and PHP method names ignore case, so '-', '_', whitespace and case in
@@ -23,19 +28,88 @@ import { PublicError, logSafeError, safeError, safeErrorDetails } from './util/s
 // filterCreatedBy. The name is everything before the first ':' (FilterSearchOption).
 // There is no '!' negation: {!created_by:X} names no handler, so BookStack ignores it
 // and the search runs unfiltered whatever X is.
-//
-// A filter read here holds no '{', so a long run of unclosed '{' is read in time in step
-// with its length rather than its square. BookStack reads '{a {created_by:5}' as one
-// filter it ignores; refusing it here only refuses a filter that does nothing.
 const USER_FILTERS = new Map([
   ['createdby', 'created_by'],
   ['updatedby', 'updated_by'],
   ['ownedby', 'owned_by']
 ]);
 
+// SearchOptions::addOptionsFromString reads a query in three passes, each removing what
+// it matched before the next runs: "exact phrases", then [tags], then {filters}. So
+// '"{created_by:5}"' is a phrase and '[{created_by:5}]' a tag, and neither filters
+// anything. The scanners below follow its patterns, one pass over the text each, so
+// they take time in step with the query's length:
+//   phrases  -?"((?:\\.|[^"\\])*)"   a backslash escapes the next character
+//   tags     -?\[(.*?)\]
+//   filters  -?\{(.*?)\}
+// PHP's '.' matches anything but a line feed, so a tag or filter ends at the first
+// closing bracket on its line, and a backslash before a line feed escapes nothing. A
+// phrase can run over line breaks.
+
+/** The query with BookStack's exact phrases taken out. */
+function removeExactPhrases(query: string): string {
+  let rest = '';
+  let copied = 0;
+  let start = -1; // the opening quote of the phrase being read
+  for (let i = 0; i < query.length; i++) {
+    const c = query[i];
+    if (start < 0) {
+      if (c === '"') start = i;
+    } else if (c === '"') {
+      const from = start > copied && query[start - 1] === '-' ? start - 1 : start;
+      rest += query.slice(copied, from);
+      copied = i + 1;
+      start = -1;
+    } else if (c === '\\') {
+      // A backslash before a line feed, or at the end, leaves the phrase unclosed. A
+      // quote escaped inside it would start a phrase that reads on from the same place
+      // and stops here too, so the next phrase can only start after i.
+      if (i + 1 < query.length && query[i + 1] !== '\n') i++;
+      else start = -1;
+    }
+  }
+  return rest + query.slice(copied);
+}
+
+/** BookStack's -?<open>(.*?)<close> matches in the query, and the query without them. */
+function takeBracketed(query: string, open: string, close: string): {
+  matches: Array<{ text: string; inner: string }>;
+  rest: string;
+} {
+  const matches: Array<{ text: string; inner: string }> = [];
+  let rest = '';
+  let copied = 0;
+  let start = -1; // the first opening bracket on this line not yet closed
+  for (let i = 0; i < query.length; i++) {
+    const c = query[i];
+    if (start < 0) {
+      if (c === open) start = i;
+    } else if (c === close) {
+      const from = start > copied && query[start - 1] === '-' ? start - 1 : start;
+      matches.push({ text: query.slice(from, i + 1), inner: query.slice(start + 1, i) });
+      rest += query.slice(copied, from);
+      copied = i + 1;
+      start = -1;
+    } else if (c === '\n') {
+      start = -1;
+    }
+  }
+  return { matches, rest: rest + query.slice(copied) };
+}
+
+/** The {filters} BookStack applies from a search query, as written in it. */
+function searchFilters(query: string): Array<{ filter: string; name: string; value: string }> {
+  const withoutTags = takeBracketed(removeExactPhrases(query), '[', ']').rest;
+  return takeBracketed(withoutTags, '{', '}').matches.map(({ text, inner }) => {
+    const colon = inner.indexOf(':');
+    return colon < 0
+      ? { filter: text, name: inner, value: '' }
+      : { filter: text, name: inner.slice(0, colon), value: inner.slice(colon + 1) };
+  });
+}
+
 function validateUserIdFilters(query: string): void {
-  for (const match of query.matchAll(/-?\{([^{}:\n]*)(?::([^{}\n]*))?\}/g)) {
-    const [filter, name, value] = match;
+  for (const { filter, name, value } of searchFilters(query)) {
     const bang = /^\s*!/.test(name);
     const canonical = USER_FILTERS.get(name.replace(/^\s*!/, '').replace(/[-_\s]/g, '').toLowerCase());
     if (!canonical) continue;
@@ -46,7 +120,21 @@ function validateUserIdFilters(query: string): void {
         `-{${canonical}:...} with the user's slug or 'me'.`
       );
     }
-    if (value !== undefined && /^\s*\d+\s*$/.test(value)) {
+    if (/^[\s\0]*$/.test(value)) {
+      throw new PublicError(
+        `Search filter ${filter} names no user: BookStack skips an author filter without a ` +
+        `value and returns unfiltered results. Give a user slug or 'me', as in {${canonical}:me}.`
+      );
+    }
+    if (value !== 'me' && /^[\s\0]*me[\s\0]*$/i.test(value)) {
+      throw new PublicError(
+        `Search filter ${filter} does not mean the token's own user: BookStack reads 'me' only ` +
+        `when it is written exactly so, in lower case with no spaces, as in {${canonical}:me}. ` +
+        `Otherwise it looks the value up as a user slug and returns unfiltered results when no ` +
+        `user has it.`
+      );
+    }
+    if (/^[\s\0]*\d+[\s\0]*$/.test(value)) {
       throw new PublicError(
         `Search filter ${filter} takes a user slug or 'me', not a numeric user ID — ` +
         `BookStack resolves these filters by slug and silently returns unfiltered results for ` +
