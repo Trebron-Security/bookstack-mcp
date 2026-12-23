@@ -44,7 +44,7 @@ These 24 tools are registered in read-only mode. BookStack permissions can still
 
 Most list tools default to `offset: 0`, `count: 50`, with count capped at 500 where specified by the schema. `get_recent_changes` defaults to 30 days and 20 results, with a maximum limit of 100. `sort` and `filter` use the underlying BookStack API syntax; check your instance's `/api/docs` for supported fields.
 
-On the list, read and export tools, IDs, `offset` and `count` must be whole numbers. IDs start at 1 and `offset` at 0. A list tool's `count` is 1 to 500.
+On the list, get and export tools, IDs, `offset` and `count` must be whole numbers. IDs start at 1 and `offset` at 0. A list tool's `count` is 1 to 500. The search tools and `get_recent_changes` keep their own limits.
 
 ## Write tools
 
