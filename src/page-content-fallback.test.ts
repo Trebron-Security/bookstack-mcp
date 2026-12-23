@@ -224,6 +224,11 @@ test('pages with content never come back empty in another format', async (t) => 
       assert.equal(substituted.content_format, 'html');
       assert.match(substituted.content_note, /no Markdown source/);
       assert.doesNotMatch(substituted.content_note, /export of its HTML/);
+
+      // The format description agrees with the note: such a page is edited through raw, not markdown.
+      const tools = (await client.listTools()).tools;
+      const formatDescription = (tools.find(tool => tool.name === 'get_page')?.inputSchema.properties as any)?.format?.description;
+      assert.match(formatDescription, /Markdown page with no stored Markdown holds only HTML.*read 'raw' and send it back as update_page\.html instead/);
     });
 
     await t.test('Markdown pages are unchanged and never call the export', async () => {
