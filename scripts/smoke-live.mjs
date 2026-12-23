@@ -45,8 +45,6 @@ const WRITE_TOOLS = [
   'update_comment', 'delete_comment', 'restore_revision', 'restore_deleted',
   'permanently_delete', 'update_tags'
 ];
-// Registered only for HTTP writer sessions with upload slots on; never in this stdio run.
-const HTTP_ONLY_WRITE_TOOLS = ['create_upload_slot', 'create_file_attachment'];
 // Write checks need these; comments are checked only when create_comment is listed.
 const WRITE_CHECK_TOOLS = ['create_page', 'update_page', 'replace_in_page', 'create_attachment', 'delete_attachment', 'delete_page'];
 // Listed only for HTTP writer sessions with upload slots on; the upload checks need both.
@@ -404,7 +402,7 @@ async function main() {
       for (const name of tools) listed.add(name);
       const missingRead = READ_TOOLS.filter(name => !listed.has(name));
       ensure(missingRead.length === 0, `read tools missing: ${missingRead.join(', ')}`);
-      const writeListed = [...WRITE_TOOLS, ...HTTP_ONLY_WRITE_TOOLS].filter(name => listed.has(name));
+      const writeListed = WRITE_TOOLS.filter(name => listed.has(name));
       if (config.serverWrite) {
         const missingWrite = WRITE_TOOLS.filter(name => !listed.has(name));
         ensure(missingWrite.length === 0, `write tools missing although BOOKSTACK_ENABLE_WRITE=true: ${missingWrite.join(', ')}`);
